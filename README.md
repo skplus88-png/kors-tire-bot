@@ -1,25 +1,19 @@
-# Kors Tire Bot — Deployment Guide
+# KORS Tire Reports Bot (@KorsTireLeads_bot)
 
-## Railway.app (Free Hosting)
+Posts automatic reports into the Telegram group **KORS Reports** (group with topics).
 
-### Step 1: Create account
-Go to railway.app → Sign up with GitHub
+## Reports
+- **Meta ads** — every day at 8:00 Vancouver time, topic "Marketing": yesterday's spend, leads, cost per lead by campaign, plus the last 7 days.
 
-### Step 2: Upload files
-New Project → Deploy from GitHub repo
-(OR: use Railway CLI)
+## Commands
+- `/id` — chat id, topic id
+- `/health` — checks the Meta connection
+- `/report` — sends the Meta report now
 
-### Step 3: Set environment variables
-In Railway dashboard → Variables → Add:
-- TELEGRAM_TOKEN = (from BotFather)
-- KOMMO_TOKEN = (your Kommo long-lived token)
-- ANTHROPIC_API_KEY = (from console.anthropic.com)
+## Railway variables
+- `TELEGRAM_TOKEN` — from BotFather (required)
+- `META_TOKEN` — system user token of app kors-marketing (Okanagan Kors)
+- `ADMIN_CHAT_ID` — optional
+- Optional overrides: `REPORTS_CHAT_ID` (-1005683194620), `MARKETING_TOPIC_ID` (2), `REPORT_HOUR` (8), `META_AD_ACCOUNT` (act_401532813728918), `META_API_VERSION` (v23.0), `LOCAL_TZ` (America/Vancouver)
 
-### Step 4: Deploy
-Railway auto-deploys. Bot will be live in ~2 minutes.
-
-## How employees use it
-1. Open Telegram → find the bot
-2. Send photo of sticker OR screenshot from Marketplace
-3. Bot reads it and creates lead in Kommo automatically
-4. Bot replies with lead summary + link to Kommo
+The old call-card → Kommo lead bot is in git history (commit f81c8a2 and earlier).
