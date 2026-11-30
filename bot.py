@@ -10,6 +10,7 @@ Commands
 - /id      chat id, topic id, user id
 - /health  checks the Meta connection
 - /report  sends the Meta report now to the Marketing topic
+- /sources [days]  where paying customers come from -> Sales topic (also weekly, Monday)
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
@@ -21,6 +22,8 @@ import os
 from zoneinfo import ZoneInfo
 
 import requests
+
+import sources
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -35,6 +38,8 @@ LOCAL_TZ = ZoneInfo(os.environ.get('LOCAL_TZ', 'America/Vancouver'))
 
 REPORTS_CHAT_ID = int(os.environ.get('REPORTS_CHAT_ID', '-1005683194620'))
 MARKETING_TOPIC_ID = int(os.environ.get('MARKETING_TOPIC_ID', '2'))
+SALES_TOPIC_ID = os.environ.get('SALES_TOPIC_ID')
+SOURCES_DAYS = int(os.environ.get('SOURCES_DAYS', '28'))
 REPORT_HOUR = int(os.environ.get('REPORT_HOUR', '8'))
 
 META_TOKEN = os.environ.get('META_TOKEN')
@@ -157,6 +162,41 @@ async def post_marketing(bot, text: str):
                            disable_web_page_preview=True)
 
 
+async def post_sales(bot, text: str):
+    if not SALES_TOPIC_ID:
+        raise RuntimeError("SALES_TOPIC_ID not set in Railway variables")
+    await bot.send_message(chat_id=REPORTS_CHAT_ID,
+                           message_thread_id=int(SALES_TOPIC_ID),
+                           text=text, parse_mode='HTML',
+                           disable_web_page_preview=True)
+
+
+async def send_sources_report(bot, days: int = None):
+    try:
+        text = sources.build_sources_report(meta_get, days or SOURCES_DAYS)
+    except Exception as exc:
+        log.error("Sources report failed: %s", exc, exc_info=True)
+        text = f"❌ Отчёт по источникам не собран: {html.escape(str(exc)[:300])}"
+    await post_sales(bot, text)
+    log.info("Sources report posted")
+
+
+async def weekly_sources_job(context: ContextTypes.DEFAULT_TYPE):
+    await send_sources_report(context.bot)
+
+
+async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    days = None
+    if context.args and context.args[0].isdigit():
+        days = max(7, min(90, int(context.args[0])))
+    try:
+        await send_sources_report(context.bot, days)
+        if update.effective_chat.id != REPORTS_CHAT_ID:
+            await update.message.reply_text("Отчёт отправлен в KORS Reports → Продажи.")
+    except Exception as exc:
+        await update.message.reply_text(f"❌ {exc}")
+
+
 async def alert_admin(bot, text: str):
     if ADMIN_CHAT_ID:
         try:
@@ -202,6 +242,22 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"✅ Meta OK — {acc.get('name')} (status {acc.get('account_status')})")
     except Exception as exc:
         lines.append(f"❌ Meta FAILED — {exc}")
+    try:
+        lines.append(f"✅ Protractor OK — {len(sources.protractor_locations())} точки"
+                     if sources.protractor_locations() else "❌ Protractor — ключи не заданы")
+        if sources.protractor_locations():
+            d = datetime.date.today()
+            inv = sources.protractor_invoices(d - datetime.timedelta(days=3), d)
+            lines[-1] += f", инвойсов за 3 дня: {len(inv)}"
+    except Exception as exc:
+        lines.append(f"❌ Protractor FAILED — {exc}")
+    try:
+        d = datetime.date.today()
+        lines.append(f"✅ Shopify OK — заказов за 3 дня: "
+                     f"{len(sources.shopify_orders(d - datetime.timedelta(days=3), d))}")
+    except Exception as exc:
+        lines.append(f"❌ Shopify FAILED — {exc}")
+    lines.append(f"Тема «Продажи»: {SALES_TOPIC_ID or '❌ SALES_TOPIC_ID не задан'}")
     lines.append(f"Отчёт каждый день в {REPORT_HOUR}:00 ({LOCAL_TZ.key}) "
                  f"→ чат {REPORTS_CHAT_ID}, тема {MARKETING_TOPIC_ID}")
     await update.message.reply_text("\n".join(lines))
@@ -212,9 +268,13 @@ def main():
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("health", cmd_health))
     app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CommandHandler("sources", cmd_sources))
     app.job_queue.run_daily(daily_job,
                             time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
                             name='meta_daily')
+    app.job_queue.run_daily(weekly_sources_job,
+                            time=datetime.time(REPORT_HOUR, 5, tzinfo=LOCAL_TZ),
+                            days=(1,), name='sources_weekly')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
              "SET" if META_TOKEN else "MISSING", REPORT_HOUR, LOCAL_TZ.key,
              REPORTS_CHAT_ID, MARKETING_TOPIC_ID)
