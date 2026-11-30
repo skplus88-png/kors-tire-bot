@@ -1365,6 +1365,15 @@ async def notify_admin(context, update, error_text: str):
         log.error("Admin notify failed: %s", exc, exc_info=True)
 
 
+def is_reports_group(update: Update) -> bool:
+    """Groups with topics are report channels, not card chats.
+
+    The bot posts reports there; it must not answer people with card prompts.
+    """
+    chat = update.effective_chat
+    return bool(chat and getattr(chat, 'is_forum', False))
+
+
 async def log_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """One line per message, whoever sent it.
 
@@ -1379,8 +1388,10 @@ async def log_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kind = ('photo' if m.photo else
             f"file {m.document.mime_type}" if m.document else
             'text' if m.text else 'other')
-    log.info("IN %s from %s id=%s store=%s", kind, who_for(update),
-             u.id if u else '?', store_for(update) or 'NOT SET')
+    log.info("IN %s from %s id=%s store=%s chat=%s thread=%s", kind, who_for(update),
+             u.id if u else '?', store_for(update) or 'NOT SET',
+             update.effective_chat.id if update.effective_chat else '?',
+             m.message_thread_id)
 
 
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1389,12 +1400,16 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
     Silence teaches a rep that the bot is broken. A sentence teaches him what
     to send.
     """
+    if is_reports_group(update):
+        return
     await update.message.reply_text(
         "I read photographs of call cards. Send the card as a photo, or as an "
         "image file, and I will read it.")
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_reports_group(update):
+        return
     msg = await update.message.reply_text("⏳ Reading the card…")
     store = store_for(update)
     when = datetime.datetime.now(LOCAL_TZ)
@@ -1551,6 +1566,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     The old bot turned any message into a lead, which is how a lead gets made
     out of "ok thanks".
     """
+    if is_reports_group(update):
+        return
     if not context.user_data.get('awaiting_fix') or not context.user_data.get('pending'):
         await update.message.reply_text(
             "Send me a photo of a call card. "
@@ -1601,6 +1618,7 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"User id: <code>{u.id}</code>\n"
         f"Chat id: <code>{update.effective_chat.id}</code>\n"
+        f"Topic id: <code>{update.effective_message.message_thread_id}</code>\n"
         f"Store: {html.escape(store)}", parse_mode='HTML')
 
 
