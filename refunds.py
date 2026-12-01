@@ -8,9 +8,12 @@ the day itself is the key.
 import datetime
 import html
 import os
+import zoneinfo
 from zoneinfo import ZoneInfo
 
 import requests
+
+zoneinfo.reset_tzpath(to=[])  # tzdata package only, see bot.py
 
 SHOPIFY_SHOP = os.environ.get('SHOPIFY_SHOP', 'sierra-tires.myshopify.com')
 SHOPIFY_TOKEN = os.environ.get('SHOPIFY_TOKEN')

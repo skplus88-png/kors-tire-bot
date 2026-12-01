@@ -20,9 +20,14 @@ import datetime
 import html
 import logging
 import os
+import zoneinfo
 from zoneinfo import ZoneInfo
 
 import requests
+
+# Time zone rules come from the tzdata package (requirements.txt), not from the
+# zone files of the server image: those were old and put Vancouver an hour off.
+zoneinfo.reset_tzpath(to=[])
 
 import refunds
 import sources
