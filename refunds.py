@@ -266,7 +266,7 @@ def pick_changes(order: dict, since: datetime.date, until: datetime.date) -> lis
     out = []
     cancel_at = order.get('cancelledAt')
     cancel_dt = _parse_dt(cancel_at) if cancel_at else None
-    absorbed = []
+    absorbed, seen_refunds = [], set()
     if cancel_dt and since <= cancel_dt.date() <= until:
         for a in agreements:
             if (a.get('reason') == 'REFUND' and a.get('refund')
@@ -283,6 +283,11 @@ def pick_changes(order: dict, since: datetime.date, until: datetime.date) -> lis
         when = _parse_dt(a['happenedAt'])
         sales = [_sale(s) for s in ((a.get('sales') or {}).get('nodes') or [])]
         if reason == 'REFUND' and a.get('refund'):
+            # Shopify can attach one refund to two agreements (seen on #15559-HC)
+            rid = a['refund'].get('legacyResourceId')
+            if rid in seen_refunds:
+                continue
+            seen_refunds.add(rid)
             rf = _refund_dict(order, a['refund'])
             out.append(dict(rf, kind='refund', when=when))
         elif reason == 'RETURN':

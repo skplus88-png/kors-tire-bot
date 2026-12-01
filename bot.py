@@ -33,6 +33,7 @@ zoneinfo.reset_tzpath(to=[])
 import refunds
 import sources
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes)
 
@@ -221,13 +222,26 @@ async def send_refunds(bot, days: int = 1) -> int:
                                     today - datetime.timedelta(days=1))
     button = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Проверено",
                                                          callback_data=REFUND_OK)]])
-    for rf in items:
-        await bot.send_message(chat_id=REPORTS_CHAT_ID,
-                               message_thread_id=int(REFUNDS_TOPIC_ID),
-                               text=refunds.change_text(rf), parse_mode='HTML',
-                               reply_markup=button, disable_web_page_preview=True)
-    log.info("Order changes posted: %s", len(items))
-    return len(items)
+    sent = 0
+    for i, rf in enumerate(items):
+        if i:
+            # Telegram allows about twenty messages a minute into one group
+            await asyncio.sleep(3.2 if len(items) > 15 else 1)
+        for attempt in range(3):
+            try:
+                await bot.send_message(chat_id=REPORTS_CHAT_ID,
+                                       message_thread_id=int(REFUNDS_TOPIC_ID),
+                                       text=refunds.change_text(rf), parse_mode='HTML',
+                                       reply_markup=button, disable_web_page_preview=True,
+                                       read_timeout=30, write_timeout=30)
+                sent += 1
+                break
+            except RetryAfter as exc:
+                await asyncio.sleep(float(exc.retry_after) + 1)
+    log.info("Order changes posted: %s of %s", sent, len(items))
+    if sent < len(items):
+        raise RuntimeError(f"отправлено {sent} из {len(items)}")
+    return sent
 
 
 async def daily_refunds_job(context: ContextTypes.DEFAULT_TYPE):
