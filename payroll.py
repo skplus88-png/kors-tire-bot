@@ -41,6 +41,7 @@ GRAPH = 'https://graph.microsoft.com/v1.0'
 BAD_IN_NAME = re.compile(r'[/\\:?*"<>|]')
 
 _done = set()   # message ids saved since this process started
+SENT_MARK = '_sent_buttons.txt'
 
 
 # ---------------------------------------------------------------- Graph
@@ -318,15 +319,11 @@ def collect(now: datetime.datetime = None):
         if m['id'] in _done:
             continue
         folder = folder_for(m)
-        if dropbox_exists(f'{folder}/_sent.txt'):
-            sent = dropbox_get(f'{folder}/_sent.txt').decode('utf-8', 'replace')
-            if 'message_id=' not in sent and dropbox_exists(f'{folder}/_message_to_telegram.txt'):
-                # sent before the "paid" buttons existed: post once more, with buttons
-                text = dropbox_get(f'{folder}/_message_to_telegram.txt').decode('utf-8')
-                to_post.append((m['id'], folder, text))
-                lines.append(f'Повтор с кнопками: {folder}')
-            else:
-                _done.add(m['id'])
+        # The bot's Dropbox app may not read file contents (no files.content.read),
+        # only check that a file exists. _sent_buttons.txt = posted with "paid"
+        # buttons; an email posted earlier without them is posted once more.
+        if dropbox_exists(f'{folder}/{SENT_MARK}'):
+            _done.add(m['id'])
             continue
         files = attachments(token, m['id'])
         if not is_pay_stub_email(files):
@@ -358,7 +355,7 @@ def collect(now: datetime.datetime = None):
 
 
 def mark_sent(msg_id: str, folder: str, when: str, message_id: int = None):
-    dropbox_put(f'{folder}/_sent.txt',
+    dropbox_put(f'{folder}/{SENT_MARK}',
                 f'Отправлено в Telegram {when}\nmessage_id={message_id}\n'.encode('utf-8'))
     _done.add(msg_id)
 
@@ -426,14 +423,14 @@ def remove_paid(text_html: str, data: str):
 
 
 def log_paid(name: str, amount: float, when: str, who: str):
-    path = f'{PAYROLL_DIR}/_paid_log.txt'
-    old = dropbox_get(path).decode('utf-8') if dropbox_exists(path) else ''
-    dropbox_put(path, (old + f'{when}\t{name}\t{money(amount)}\tотметил {who}\n').encode('utf-8'))
+    """One small file per press (the app cannot read files back to append)."""
+    safe = BAD_IN_NAME.sub(' ', f'{when.replace(":", "-")} {name} {money(amount)}')
+    dropbox_put(f'{PAYROLL_DIR}/_paid/{safe}.txt',
+                f'{when}\t{name}\t{money(amount)}\tотметил {who}\n'.encode('utf-8'))
 
 
 def topic_id_saved():
-    path = f'{PAYROLL_DIR}/_topic.txt'
-    return int(dropbox_get(path).decode().strip()) if dropbox_exists(path) else None
+    return None   # the topic id lives in PAYROLL_TOPIC_ID (default 45, bot.py)
 
 
 def save_topic_id(tid: int):

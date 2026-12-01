@@ -20,7 +20,7 @@ Background
   (created by the bot on first use). Once per email (marker _sent.txt).
   Each person has a "✅ Оплачено" button: the line disappears, the remaining
   total is recounted, the message is deleted when everybody is paid; every
-  press is logged to PAYROLL/_paid_log.txt.
+  press is logged as a file in PAYROLL/_paid/.
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
@@ -293,7 +293,7 @@ async def on_refund_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='HTML', disable_web_page_preview=True)
 
 
-PAYROLL_TOPIC_ID = os.environ.get('PAYROLL_TOPIC_ID')
+PAYROLL_TOPIC_ID = os.environ.get('PAYROLL_TOPIC_ID', '45')
 _PAYROLL_FAILS = {'n': 0}
 
 
@@ -368,7 +368,7 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
                 tid = await payroll_topic(bot)
                 await bot.send_message(
                     chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
-                    text=f"⛔ Зарплата: уже час не могу проверить почту info@ — "
+                    text=f"⛔ Зарплата: уже час не могу обработать почту info@ — "
                          f"листки Алёны не увижу, пока не починят.\n{html.escape(err[:400])}")
             except Exception as exc2:
                 log.error("Payroll alert failed: %s", exc2)
