@@ -134,11 +134,13 @@ def refund_text(rf: dict) -> str:
 
 SCAN_Q = """
 query($q: String!, $since: String!, $after: String) {
-  orders(first: 100, query: $q, sortKey: UPDATED_AT, after: $after) {
+  orders(first: 50, query: $q, sortKey: UPDATED_AT, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id cancelledAt
-      agreements(first: 25, query: $since) { nodes { reason happenedAt } }
+      id createdAt cancelledAt
+      refunds(first: 20) { createdAt }
+      transactions(first: 20) { kind status processedAt }
+      agreements(first: 10, query: $since) { nodes { reason happenedAt } }
     }
   }
 }"""
@@ -146,23 +148,23 @@ query($q: String!, $since: String!, $after: String) {
 DETAIL_Q = """
 query($id: ID!, $since: String!) {
   order(id: $id) {
-    name cancelledAt cancelReason
+    name createdAt cancelledAt cancelReason
     customer { displayName }
+    refunds(first: 50) {
+      legacyResourceId createdAt note
+      totalRefundedSet { shopMoney { amount } }
+      refundLineItems(first: 50) {
+        nodes { quantity restockType lineItem { name sku } }
+      }
+    }
+    transactions(first: 30) {
+      kind status processedAt gateway
+      amountSet { shopMoney { amount } }
+    }
     agreements(first: 25, query: $since) {
       nodes {
         __typename reason happenedAt
-        ... on RefundAgreement {
-          refund {
-            legacyResourceId createdAt note
-            totalRefundedSet { shopMoney { amount } }
-            refundLineItems(first: 50) {
-              nodes { quantity restockType lineItem { name sku } }
-            }
-          }
-        }
-        ... on ReturnAgreement {
-          return { name status }
-        }
+        ... on ReturnAgreement { return { name status } }
         sales(first: 50) {
           nodes {
             actionType lineType quantity
@@ -226,9 +228,11 @@ def shopify_changes(since: datetime.date, until: datetime.date) -> list:
     for _ in range(100):
         conn = _gql(SCAN_Q, {'q': q, 'since': since_q, 'after': after})['orders']
         for o in conn['nodes']:
-            hit = _in(o.get('cancelledAt'), since, until) or any(
-                a['reason'] != 'ORDER' and _in(a['happenedAt'], since, until)
-                for a in o['agreements']['nodes'])
+            hit = (_in(o.get('cancelledAt'), since, until)
+                   or any(_in(r.get('createdAt'), since, until) for r in o.get('refunds') or [])
+                   or any(_late_payment(o, t, since, until) for t in o.get('transactions') or [])
+                   or any(a['reason'] != 'ORDER' and _in(a['happenedAt'], since, until)
+                          for a in o['agreements']['nodes']))
             if hit and o['id'] not in ids:
                 ids.append(o['id'])
         if not conn['pageInfo']['hasNextPage']:
@@ -258,49 +262,76 @@ def _refund_dict(order: dict, rf: dict) -> dict:
                         datetime.date.min, datetime.date.max)[0]
 
 
+SAME_EVENT = datetime.timedelta(seconds=5)
+
+
+def _late_payment(order: dict, t: dict, since, until) -> bool:
+    """A payment taken on an order that already existed: money moved later."""
+    if t.get('kind') not in ('SALE', 'CAPTURE') or t.get('status') != 'SUCCESS':
+        return False
+    if not _in(t.get('processedAt'), since, until) or not order.get('createdAt'):
+        return False
+    # same-day extra payments (split card/cash) belong to the sale itself
+    return _parse_dt(t['processedAt']).date() > _parse_dt(order['createdAt']).date()
+
+
 def pick_changes(order: dict, since: datetime.date, until: datetime.date) -> list:
+    """Refunds come from Order.refunds (complete: Shopify does not create an
+    agreement for every refund, seen on #15523-HC 17.11).  Returns and order
+    edits come from agreements; a refund made in the same second belongs to
+    that return/edit.  Late payments come from transactions."""
     name = order.get('name') or '?'
     base = {'order': name,
             'customer': ((order.get('customer') or {}).get('displayName') or '').strip()}
-    agreements = (order.get('agreements') or {}).get('nodes') or []
+    refunds_ = {}
+    for rf in order.get('refunds') or []:
+        rid = rf.get('legacyResourceId')
+        if rid not in refunds_ and _in(rf.get('createdAt'), since, until):
+            refunds_[rid] = _refund_dict(order, rf)
+    used = set()
     out = []
+
+    def take_refunds(when, before=SAME_EVENT, after=SAME_EVENT):
+        got = []
+        for rid, r in refunds_.items():
+            if rid not in used and when - before <= r['when'] <= when + after:
+                used.add(rid)
+                got.append(r)
+        return got
+
     cancel_at = order.get('cancelledAt')
-    cancel_dt = _parse_dt(cancel_at) if cancel_at else None
-    absorbed, seen_refunds = [], set()
-    if cancel_dt and since <= cancel_dt.date() <= until:
-        for a in agreements:
-            if (a.get('reason') == 'REFUND' and a.get('refund')
-                    and cancel_dt - datetime.timedelta(minutes=5)
-                    <= _parse_dt(a['happenedAt']) <= cancel_dt + CANCEL_MERGE):
-                absorbed.append(a)
-        out.append(dict(base, kind='cancel', when=cancel_dt,
-                        reason=order.get('cancelReason') or '',
-                        refunds=[_refund_dict(order, a['refund']) for a in absorbed]))
-    for a in agreements:
+    if cancel_at and _in(cancel_at, since, until):
+        when = _parse_dt(cancel_at)
+        out.append(dict(base, kind='cancel', when=when, reason=order.get('cancelReason') or '',
+                        refunds=take_refunds(when, datetime.timedelta(minutes=5), CANCEL_MERGE)))
+    for a in (order.get('agreements') or {}).get('nodes') or []:
         reason = a.get('reason')
-        if reason == 'ORDER' or a in absorbed or not _in(a.get('happenedAt'), since, until):
+        if reason in ('ORDER', 'REFUND') or not _in(a.get('happenedAt'), since, until):
             continue
         when = _parse_dt(a['happenedAt'])
-        sales = [_sale(s) for s in ((a.get('sales') or {}).get('nodes') or [])]
-        if reason == 'REFUND' and a.get('refund'):
-            # Shopify can attach one refund to two agreements (seen on #15559-HC)
-            rid = a['refund'].get('legacyResourceId')
-            if rid in seen_refunds:
-                continue
-            seen_refunds.add(rid)
-            rf = _refund_dict(order, a['refund'])
-            out.append(dict(rf, kind='refund', when=when))
-        elif reason == 'RETURN':
+        sales = [_sale(x) for x in ((a.get('sales') or {}).get('nodes') or [])]
+        paid = take_refunds(when)
+        if reason == 'RETURN':
             ret = a.get('return') or {}
-            # items given in exchange come as ORDER sales of the return itself
-            # (exchangeLineItems differs between API versions, so not used)
             exch = [{'qty': abs(x['qty']), 'name': x['name'], 'sku': x['sku']}
                     for x in sales if x['action'] == 'ORDER' and x['type'] == 'PRODUCT'
                     and x['sku'] != ECO_SKU and x['name']]
             out.append(dict(base, kind='return', when=when, rname=ret.get('name') or '',
-                            status=ret.get('status') or '', sales=sales, exchange=exch))
+                            status=ret.get('status') or '', sales=sales, exchange=exch,
+                            refunds=paid))
         else:  # ORDER_EDIT and anything new Shopify may add
-            out.append(dict(base, kind='edit', when=when, reason=reason or '', sales=sales))
+            out.append(dict(base, kind='edit', when=when, reason=reason or '', sales=sales,
+                            refunds=paid))
+    for rid, r in refunds_.items():
+        if rid not in used:
+            out.append(dict(r, kind='refund'))
+    for t in order.get('transactions') or []:
+        if _late_payment(order, t, since, until):
+            out.append(dict(base, kind='payment', when=_parse_dt(t['processedAt']),
+                            amount=float(((t.get('amountSet') or {}).get('shopMoney') or {})
+                                         .get('amount') or 0),
+                            gateway=t.get('gateway') or '',
+                            created=_parse_dt(order['createdAt'])))
     return out
 
 
@@ -353,6 +384,12 @@ def change_text(it: dict) -> str:
         else:
             lines.append("Возврата денег при отмене не было")
         return "\n".join(lines)
+    if kind == 'payment':
+        lines = _head('💵', 'Оплата по ранее созданному заказу', it)
+        lines.append(f"Заказ создан: {it['created']:%d.%m.%Y}")
+        lines.append(f"Получено: <b>${it['amount']:,.2f}</b>"
+                     + (f" ({html.escape(it['gateway'])})" if it['gateway'] else ''))
+        return "\n".join(lines)
     goods = [s for s in it['sales'] if s['sku'] != ECO_SKU]
     total = sum(s['amount'] for s in it['sales'])
     eco = ' (с эко-сбором)' if len(goods) < len(it['sales']) else ''
@@ -377,12 +414,24 @@ def change_text(it: dict) -> str:
         if exchange:
             lines.append(f"Разница по сумме{eco}: <b>{_money(total)}</b>")
         else:
-            lines.append(f"Сумма принятого{eco}: <b>{_money(total)}</b> — "
-                         "деньги клиенту отдельным сообщением «Возврат», если возвращали")
+            lines.append(f"Сумма принятого{eco}: <b>{_money(total)}</b>")
+        lines.extend(_paid_lines(it))
         return "\n".join(lines)
     lines = _head('✏️', 'Правка заказа', it)
     lines.extend(_sale_line(s) for s in goods)
     if not goods:
         lines.append("• товары не менялись")
     lines.append(f"Сумма заказа изменилась{eco}: <b>{_money(total)}</b>")
+    lines.extend(_paid_lines(it))
     return "\n".join(lines)
+
+
+def _paid_lines(it: dict) -> list:
+    rs = it.get('refunds') or []
+    paid = sum(r['amount'] for r in rs)
+    out = [f"Деньги клиенту вернули: <b>${paid:,.2f}</b>" if paid > 0
+           else "Деньги клиенту не возвращали"]
+    notes = '; '.join(r['note'] for r in rs if r['note'])
+    if notes:
+        out.append(f"Комментарий: {html.escape(notes)}")
+    return out
