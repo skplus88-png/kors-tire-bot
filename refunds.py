@@ -161,10 +161,7 @@ query($id: ID!, $since: String!) {
           }
         }
         ... on ReturnAgreement {
-          return {
-            name status
-            exchangeLineItems(first: 20) { nodes { title variantSku quantity } }
-          }
+          return { name status }
         }
         sales(first: 50) {
           nodes {
@@ -290,10 +287,11 @@ def pick_changes(order: dict, since: datetime.date, until: datetime.date) -> lis
             out.append(dict(rf, kind='refund', when=when))
         elif reason == 'RETURN':
             ret = a.get('return') or {}
-            exch = [{'qty': n.get('quantity') or 0,
-                     'name': ' '.join((n.get('title') or '').split()),
-                     'sku': n.get('variantSku') or ''}
-                    for n in ((ret.get('exchangeLineItems') or {}).get('nodes') or [])]
+            # items given in exchange come as ORDER sales of the return itself
+            # (exchangeLineItems differs between API versions, so not used)
+            exch = [{'qty': abs(x['qty']), 'name': x['name'], 'sku': x['sku']}
+                    for x in sales if x['action'] == 'ORDER' and x['type'] == 'PRODUCT'
+                    and x['sku'] != ECO_SKU and x['name']]
             out.append(dict(base, kind='return', when=when, rname=ret.get('name') or '',
                             status=ret.get('status') or '', sales=sales, exchange=exch))
         else:  # ORDER_EDIT and anything new Shopify may add
