@@ -5,7 +5,7 @@ Posts automatic reports into the Telegram group **KORS Reports** (group with top
 ## Reports
 - **Meta ads** — every day at 8:00 Vancouver time, topic "Marketing": yesterday's spend, leads, cost per lead by campaign, plus the last 7 days.
 
-- **Shopify refunds** — every day at 8:15, topic "Возвраты": one message per refund made the day before, with a button "Проверено". The message stays as a reminder until the button is pressed. Needs `REFUNDS_TOPIC_ID`.
+- **Shopify refunds** — every day at 8:15, topic "Возвраты": one message per refund made the day before, with a button "Проверено". The message stays as a reminder until the button is pressed. Topic id 17 (`REFUNDS_TOPIC_ID`).
 
 ## Commands
 - `/refunds [days]` — posts the refunds of the last N days (default 1) again

@@ -43,7 +43,7 @@ REPORTS_CHAT_ID = int(os.environ.get('REPORTS_CHAT_ID', '-1005683194620'))
 MARKETING_TOPIC_ID = int(os.environ.get('MARKETING_TOPIC_ID', '2'))
 SALES_TOPIC_ID = os.environ.get('SALES_TOPIC_ID', '3')
 SOURCES_DAYS = int(os.environ.get('SOURCES_DAYS', '28'))
-REFUNDS_TOPIC_ID = os.environ.get('REFUNDS_TOPIC_ID', '')
+REFUNDS_TOPIC_ID = os.environ.get('REFUNDS_TOPIC_ID', '17')
 REFUND_OK = 'refund_ok'
 REPORT_HOUR = int(os.environ.get('REPORT_HOUR', '8'))
 
