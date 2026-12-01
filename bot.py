@@ -11,11 +11,12 @@ Commands
 - /health  checks the Meta connection
 - /report  sends the Meta report now to the Marketing topic
 - /sources [days]  where paying customers come from -> Sales topic (also weekly, Monday)
-- /refunds [days]  Shopify refunds of the last N days -> Refunds topic (also daily, for yesterday)
+- /refunds [days]  changes to Shopify orders (refund, return, exchange, edit, cancel) of the last N days -> Refunds topic (also daily, for yesterday)
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
 """
+import asyncio
 import datetime
 import html
 import logging
@@ -210,20 +211,22 @@ async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------- refunds
 
 async def send_refunds(bot, days: int = 1) -> int:
-    """One message per Shopify refund of the last `days` full days."""
+    """One message per change to a Shopify order (refund, return, exchange,
+    edit, cancellation) of the last `days` full days."""
     if not REFUNDS_TOPIC_ID:
         raise RuntimeError("REFUNDS_TOPIC_ID not set")
     today = datetime.datetime.now(LOCAL_TZ).date()
-    items = refunds.shopify_refunds(today - datetime.timedelta(days=days),
+    items = await asyncio.to_thread(refunds.shopify_changes,
+                                    today - datetime.timedelta(days=days),
                                     today - datetime.timedelta(days=1))
     button = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Проверено",
                                                          callback_data=REFUND_OK)]])
     for rf in items:
         await bot.send_message(chat_id=REPORTS_CHAT_ID,
                                message_thread_id=int(REFUNDS_TOPIC_ID),
-                               text=refunds.refund_text(rf), parse_mode='HTML',
+                               text=refunds.change_text(rf), parse_mode='HTML',
                                reply_markup=button, disable_web_page_preview=True)
-    log.info("Refunds posted: %s", len(items))
+    log.info("Order changes posted: %s", len(items))
     return len(items)
 
 
@@ -237,7 +240,7 @@ async def daily_refunds_job(context: ContextTypes.DEFAULT_TYPE):
         log.error("Refunds failed: %s", exc, exc_info=True)
         await context.bot.send_message(
             chat_id=REPORTS_CHAT_ID, message_thread_id=int(REFUNDS_TOPIC_ID),
-            text=f"❌ Возвраты за вчера не собраны: {html.escape(str(exc)[:300])}")
+            text=f"❌ Изменения заказов за вчера не собраны: {html.escape(str(exc)[:300])}")
 
 
 async def cmd_refunds(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -247,7 +250,7 @@ async def cmd_refunds(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         n = await send_refunds(context.bot, days)
         await update.message.reply_text(
-            f"Возвратов за {days} дн.: {n}" + (" — отправлены в «Возвраты»." if n else "."))
+            f"Изменений заказов за {days} дн.: {n}" + (" — отправлены в «Возвраты»." if n else "."))
     except Exception as exc:
         await update.message.reply_text(f"❌ {exc}")
 
