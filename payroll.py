@@ -1,10 +1,14 @@
 """Payroll: pay stubs from the accountant -> Dropbox -> (later) Telegram.
 
-Stage 1 (this version): read the info@ mailbox through Microsoft Graph
-(app "KORS Mail Collector", Mail.Read application permission), find the
-accountant's pay stub emails, save every PDF attachment to Dropbox and next to
-each PDF the text pypdf reads out of it. Nothing is posted to Telegram yet:
-the parser is written against that text in stage 2.
+Read the info@ mailbox through Microsoft Graph (app "KORS Mail Collector",
+Mail.Read application permission), find the accountant's pay stub emails, save
+every PDF attachment to Dropbox and next to each PDF the text pypdf reads out
+of it, then read the net pay of every person out of the PP-*.pdf stubs.
+
+Nothing is guessed. A person counts only when the stub balances:
+Total Pay (a "$" figure printed on the stub) = Net Pay + Taxes + Deductions.
+One stub that does not balance, or one page without a name or net pay, and
+the message says so instead of giving a list.
 
 Dropbox: the bot's app folder (/Apps/KORS Card Scans), sub-folder PAYROLL.
 Every run writes PAYROLL/_status.txt so the result can be checked without logs.
@@ -69,7 +73,7 @@ def payroll_messages(token: str, now: datetime.datetime) -> list:
     url = f'{GRAPH}/users/{PAYROLL_MAILBOX}/messages'
     params = {'$filter': f'receivedDateTime ge {since}',
               '$orderby': 'receivedDateTime desc',
-              '$select': 'id,subject,from,receivedDateTime,hasAttachments',
+              '$select': 'id,subject,from,receivedDateTime,hasAttachments,body',
               '$top': '100'}
     found = []
     while url:
@@ -144,6 +148,133 @@ def pdf_text(data: bytes) -> str:
     return '\n'.join(pages)
 
 
+# ---------------------------------------------------------------- parse
+
+MONEY = re.compile(r'^\$(-?[\d,]+\.\d\d)$')
+DATE = re.compile(r'^(\d{4})\.(\d\d)\.(\d\d)$')
+WARN_WORDS = re.compile(r'balance|advance|remaining|already (been )?(paid|transferred)|'
+                        r'e-?transfer|owing|owed|deduct|correction|corrected|revised|instead',
+                        re.I)
+
+
+def _num(x: str) -> float:
+    return round(float(x.replace(',', '')), 2)
+
+
+def parse_stub_page(text: str) -> dict:
+    """One page = one person. Raises ValueError when anything is missing."""
+    lines = [l.strip() for l in text.splitlines()]
+    nets = [l for l in lines if l.startswith('NET PAY: $')]
+    if len(nets) != 1:
+        raise ValueError(f'строк «NET PAY: $» на странице {len(nets)}, нужна одна')
+    i = lines.index(nets[0])
+    net = _num(nets[0][len('NET PAY: $'):])
+    after = [MONEY.match(l) for l in lines[i + 1:i + 3]]
+    if not all(after):
+        raise ValueError('после NET PAY нет двух сумм (налоги, удержания)')
+    taxes, deductions = (_num(m.group(1)) for m in after)
+    gross = round(net + taxes + deductions, 2)
+    printed = {_num(m.group(1)) for m in (MONEY.match(l) for l in lines) if m}
+    if gross not in printed:
+        raise ValueError(f'не сходится: на руки {net:,.2f} + налоги {taxes:,.2f} + '
+                         f'удержания {deductions:,.2f} = {gross:,.2f}, такой суммы '
+                         f'«Total Pay» в листке нет')
+    names = [l for k, l in enumerate(lines[:-1])
+             if l and l == lines[k + 1] and re.fullmatch(r"[A-Za-z][A-Za-z .'\-]+", l)
+             and 'CANADA INC' not in l.upper()]
+    if not names:
+        raise ValueError('не найдено имя')
+    dates = sorted({datetime.date(int(m[1]), int(m[2]), int(m[3]))
+                    for m in (DATE.match(l) for l in lines) if m})
+    if len(dates) < 2:
+        raise ValueError('не найден период')
+    return {'name': names[0], 'net': net, 'taxes': taxes, 'deductions': deductions,
+            'gross': gross, 'start': dates[0], 'end': dates[-1]}
+
+
+def split_pages(text: str) -> list:
+    return [p for p in re.split(r'===== PAGE \d+ =====\n', text) if p.strip()]
+
+
+def parse_das(text: str):
+    """Total to remit = the figure that equals three other figures added up."""
+    vals = sorted({_num(m.group(1)) for m in (MONEY.match(l.strip()) for l in text.splitlines()) if m})
+    for total in sorted(vals, reverse=True):
+        rest = [v for v in vals if v < total]
+        for a in range(len(rest)):
+            for b in range(a + 1, len(rest)):
+                for c in range(b + 1, len(rest)):
+                    if round(rest[a] + rest[b] + rest[c], 2) == total:
+                        return total
+    return None
+
+
+def body_text(msg: dict) -> str:
+    raw = ((msg.get('body') or {}).get('content') or '')
+    raw = re.sub(r'(?is)<(style|script).*?</\1>', ' ', raw)
+    raw = re.sub(r'<[^>]+>', ' ', raw)
+    raw = (raw.replace('&nbsp;', ' ').replace('&amp;', '&').replace('&#8211;', '-')
+              .replace('–', '-'))
+    return re.sub(r'\s+', ' ', raw).strip()
+
+
+def money(x: float) -> str:
+    return f'${x:,.2f}'
+
+
+def build_message(msg: dict, files: dict, folder: str) -> str:
+    """files: name -> extracted text. Returns the Telegram text (HTML)."""
+    import html
+    out = ['💵 <b>Зарплата — к переводу</b>']
+    problems, grand = [], 0.0
+    stubs = sorted(n for n in files if n.upper().startswith('PP-') and n.lower().endswith('.pdf'))
+    for name in stubs:
+        pages = split_pages(files[name])
+        people = []
+        for k, page in enumerate(pages, 1):
+            try:
+                people.append(parse_stub_page(page))
+            except ValueError as exc:
+                problems.append(f'{name}, стр. {k}: {exc}')
+        if not people:
+            continue
+        periods = {(p['start'], p['end']) for p in people}
+        per = '; '.join(f'{a:%d.%m}–{b:%d.%m.%Y}' for a, b in sorted(periods))
+        out.append(f'\n<b>{per}</b>')
+        for p in people:
+            out.append(f'• {html.escape(p["name"])} — <b>{money(p["net"])}</b>')
+        sub = round(sum(p['net'] for p in people), 2)
+        grand += sub
+        out.append(f'Итого: {money(sub)}')
+    names = [l for l in out if l.startswith('• ')]
+    if len(names) != len(set(names)):
+        problems.append('один и тот же человек встречается дважды')
+    if not stubs:
+        problems.append('в письме нет листков PP-*.pdf')
+    if problems:
+        return ('⛔ <b>Зарплата: список НЕ выдаю — листки не сошлись</b>\n'
+                + '\n'.join(html.escape(p) for p in problems)
+                + f'\n\nПисьмо: {html.escape(msg.get("subject") or "")}\nPDF: {html.escape(folder)}')
+    out.append(f'\n<b>Всего к переводу: {money(round(grand, 2))}</b>')
+    das = [n for n in files if n.upper().startswith('DAS') and n.lower().endswith('.pdf')]
+    body = body_text(msg)
+    if das:
+        total = parse_das(files[das[0]])
+        due = re.search(r'due (?:by|on) ([A-Z][a-z]+ \d{1,2}, \d{4})', body)
+        if total:
+            out.append(f'\nНалоги в CRA (не сотрудникам): {money(total)}'
+                       + (f', срок {due.group(1)}' if due else ''))
+        else:
+            out.append('\n⚠️ Сумму налогов в CRA из DAS не прочитал — смотри PDF')
+    warn = [s.strip() for s in re.split(r'(?<=[.!?])\s+', body) if WARN_WORDS.search(s)]
+    if warn:
+        out.append('\n⚠️ <b>В письме Алёны есть про остаток/аванс — суммы выше могут '
+                   'быть не к переводу целиком:</b>\n«' + html.escape(' '.join(warn)[:600]) + '»')
+    out.append('\n✅ У каждого сходится: начислено = на руки + налоги + удержания.')
+    out.append(f'PDF: Dropbox {html.escape("/Apps/KORS Card Scans" + folder)}')
+    return '\n'.join(out)
+
+
 # ---------------------------------------------------------------- run
 
 def folder_for(msg: dict) -> str:
@@ -153,21 +284,48 @@ def folder_for(msg: dict) -> str:
     return f'{PAYROLL_DIR}/{day} {subj}'
 
 
-def run_once(now: datetime.datetime = None) -> str:
-    """Save every new pay stub email. Returns a one-paragraph status."""
+def dropbox_exists(path: str) -> bool:
+    r = requests.post('https://api.dropboxapi.com/2/files/get_metadata',
+                      headers={'Authorization': f'Bearer {dropbox_token()}',
+                               'Content-Type': 'application/json'},
+                      data=json.dumps({'path': path}), timeout=30)
+    if r.status_code == 200:
+        return True
+    if r.status_code == 409 and 'not_found' in r.text:
+        return False
+    raise RuntimeError(f'Dropbox get_metadata {path}: {r.status_code} {r.text[:200]}')
+
+
+def dropbox_get(path: str) -> bytes:
+    r = requests.post('https://content.dropboxapi.com/2/files/download',
+                      headers={'Authorization': f'Bearer {dropbox_token()}',
+                               'Dropbox-API-Arg': json.dumps({'path': path}, ensure_ascii=True)},
+                      timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f'Dropbox download {path}: {r.status_code} {r.text[:200]}')
+    return r.content
+
+
+def collect(now: datetime.datetime = None):
+    """Save every new pay stub email. Returns (status, [(folder, telegram text)])."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     token = graph_token()
     msgs = payroll_messages(token, now)
     lines = [f'{now:%Y-%m-%d %H:%M} UTC: писем от {PAYROLL_SENDER_DOMAIN} с вложениями '
              f'за {PAYROLL_LOOKBACK_DAYS} дн. в {PAYROLL_MAILBOX}: {len(msgs)}']
+    to_post = []
     for m in msgs:
         if m['id'] in _done:
             continue
+        folder = folder_for(m)
+        if dropbox_exists(f'{folder}/_sent.txt'):
+            _done.add(m['id'])
+            continue
         files = attachments(token, m['id'])
         if not is_pay_stub_email(files):
+            _done.add(m['id'])
             continue
-        folder = folder_for(m)
-        saved = []
+        texts = {}
         for name, data in files:
             if not name.lower().endswith('.pdf'):
                 continue
@@ -178,27 +336,37 @@ def run_once(now: datetime.datetime = None) -> str:
             except Exception as exc:
                 text = f'PDF NOT READ: {type(exc).__name__}: {exc}'
             dropbox_put(f'{folder}/{safe}.txt', text.encode('utf-8'))
-            saved.append(f'{safe} ({len(data)} байт, текста {len(text)} знаков)')
+            texts[safe] = text
         dropbox_put(f'{folder}/_message.json', json.dumps(
             {'id': m['id'], 'subject': m.get('subject'),
              'received': m.get('receivedDateTime'),
-             'from': ((m.get('from') or {}).get('emailAddress') or {}).get('address')},
+             'from': ((m.get('from') or {}).get('emailAddress') or {}).get('address'),
+             'body': body_text(m)},
             ensure_ascii=False, indent=1).encode('utf-8'))
-        _done.add(m['id'])
-        lines.append(f'Сохранено в {folder}: ' + '; '.join(saved))
-    return '\n'.join(lines)
+        text = build_message(m, texts, folder)
+        dropbox_put(f'{folder}/_message_to_telegram.txt', text.encode('utf-8'))
+        to_post.append((m['id'], folder, text))
+        lines.append(f'Новое письмо: {folder} — к отправке в Telegram')
+    return '\n'.join(lines), to_post
 
 
-def run_and_record() -> str:
-    """run_once, and whatever happens leave PAYROLL/_status.txt behind."""
-    try:
-        status = 'OK\n' + run_once()
-    except Exception as exc:
-        log.error('Payroll run failed: %s', exc, exc_info=True)
-        status = f'ОШИБКА\n{type(exc).__name__}: {exc}'
+def mark_sent(msg_id: str, folder: str, when: str):
+    dropbox_put(f'{folder}/_sent.txt', f'Отправлено в Telegram {when}\n'.encode('utf-8'))
+    _done.add(msg_id)
+
+
+def topic_id_saved():
+    path = f'{PAYROLL_DIR}/_topic.txt'
+    return int(dropbox_get(path).decode().strip()) if dropbox_exists(path) else None
+
+
+def save_topic_id(tid: int):
+    dropbox_put(f'{PAYROLL_DIR}/_topic.txt', str(tid).encode())
+
+
+def record_status(status: str):
     try:
         dropbox_put(f'{PAYROLL_DIR}/_status.txt', status.encode('utf-8'))
     except Exception as exc:
         log.error('Payroll status not written: %s', exc)
     log.info('Payroll: %s', status.replace('\n', ' | '))
-    return status

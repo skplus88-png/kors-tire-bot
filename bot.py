@@ -14,9 +14,10 @@ Commands
 - /refunds [days]  changes to Shopify orders (refund, return, exchange, edit, cancel) of the last N days -> Refunds topic (also daily, for yesterday)
 
 Background
-- payroll: every 15 min reads the accountant's pay stub emails in info@ and
-  saves the PDFs (and their text) to Dropbox /Apps/KORS Card Scans/PAYROLL.
-  Stage 1: nothing is posted to Telegram yet (see payroll.py).
+- payroll: every 15 min reads the accountant's pay stub emails in info@,
+  saves the PDFs (and their text) to Dropbox /Apps/KORS Card Scans/PAYROLL and
+  posts who gets how much (net pay, read from the stubs) to topic "Зарплата"
+  (created by the bot on first use). Once per email (marker _sent.txt).
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
@@ -289,8 +290,50 @@ async def on_refund_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='HTML', disable_web_page_preview=True)
 
 
+PAYROLL_TOPIC_ID = os.environ.get('PAYROLL_TOPIC_ID')
+_PAYROLL_FAILS = {'n': 0}
+
+
+async def payroll_topic(bot) -> int:
+    if PAYROLL_TOPIC_ID:
+        return int(PAYROLL_TOPIC_ID)
+    tid = await asyncio.to_thread(payroll.topic_id_saved)
+    if tid:
+        return tid
+    topic = await bot.create_forum_topic(chat_id=REPORTS_CHAT_ID, name='Зарплата')
+    await asyncio.to_thread(payroll.save_topic_id, topic.message_thread_id)
+    return topic.message_thread_id
+
+
 async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
-    await asyncio.to_thread(payroll.run_and_record)
+    """Every 15 min: new pay stub email -> PDFs to Dropbox -> one message to 'Зарплата'."""
+    bot = context.bot
+    try:
+        status, to_post = await asyncio.to_thread(payroll.collect)
+        for msg_id, folder, text in to_post:
+            tid = await payroll_topic(bot)
+            await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                                   text=text, parse_mode='HTML',
+                                   disable_web_page_preview=True)
+            when = datetime.datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')
+            await asyncio.to_thread(payroll.mark_sent, msg_id, folder, when)
+            status += f'\nОтправлено в тему {tid}: {folder}'
+        _PAYROLL_FAILS['n'] = 0
+        await asyncio.to_thread(payroll.record_status, 'OK\n' + status)
+    except Exception as exc:
+        log.error("Payroll failed: %s", exc, exc_info=True)
+        _PAYROLL_FAILS['n'] += 1
+        err = f'{type(exc).__name__}: {exc}'
+        await asyncio.to_thread(payroll.record_status, 'ОШИБКА\n' + err)
+        if _PAYROLL_FAILS['n'] == 4:   # an hour of failures: say it once
+            try:
+                tid = await payroll_topic(bot)
+                await bot.send_message(
+                    chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                    text=f"⛔ Зарплата: уже час не могу проверить почту info@ — "
+                         f"листки Алёны не увижу, пока не починят.\n{html.escape(err[:400])}")
+            except Exception as exc2:
+                log.error("Payroll alert failed: %s", exc2)
 
 
 async def alert_admin(bot, text: str):
