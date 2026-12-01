@@ -13,6 +13,11 @@ Commands
 - /sources [days]  where paying customers come from -> Sales topic (also weekly, Monday)
 - /refunds [days]  changes to Shopify orders (refund, return, exchange, edit, cancel) of the last N days -> Refunds topic (also daily, for yesterday)
 
+Background
+- payroll: every 15 min reads the accountant's pay stub emails in info@ and
+  saves the PDFs (and their text) to Dropbox /Apps/KORS Card Scans/PAYROLL.
+  Stage 1: nothing is posted to Telegram yet (see payroll.py).
+
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
 """
@@ -30,6 +35,7 @@ import requests
 # zone files of the server image: those were old and put Vancouver an hour off.
 zoneinfo.reset_tzpath(to=[])
 
+import payroll
 import refunds
 import sources
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -283,6 +289,10 @@ async def on_refund_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='HTML', disable_web_page_preview=True)
 
 
+async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
+    await asyncio.to_thread(payroll.run_and_record)
+
+
 async def alert_admin(bot, text: str):
     if ADMIN_CHAT_ID:
         try:
@@ -367,6 +377,8 @@ def main():
     app.job_queue.run_daily(daily_refunds_job,
                             time=datetime.time(REPORT_HOUR, 15, tzinfo=LOCAL_TZ),
                             name='refunds_daily')
+    app.job_queue.run_repeating(payroll_job, interval=900, first=60,
+                                name='payroll_poll')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
              "SET" if META_TOKEN else "MISSING", REPORT_HOUR, LOCAL_TZ.key,
              REPORTS_CHAT_ID, MARKETING_TOPIC_ID)
