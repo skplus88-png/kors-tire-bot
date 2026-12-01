@@ -18,6 +18,9 @@ Background
   saves the PDFs (and their text) to Dropbox /Apps/KORS Card Scans/PAYROLL and
   posts who gets how much (net pay, read from the stubs) to topic "Зарплата"
   (created by the bot on first use). Once per email (marker _sent.txt).
+  Each person has a "✅ Оплачено" button: the line disappears, the remaining
+  total is recounted, the message is deleted when everybody is paid; every
+  press is logged to PAYROLL/_paid_log.txt.
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
@@ -294,6 +297,40 @@ PAYROLL_TOPIC_ID = os.environ.get('PAYROLL_TOPIC_ID')
 _PAYROLL_FAILS = {'n': 0}
 
 
+def payroll_keyboard(text_html: str):
+    people = payroll.people_in(text_html)
+    if not people:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"✅ Оплачено: {name} {payroll.money(amount)}",
+        callback_data=payroll.button_data(name))] for name, amount in people])
+
+
+async def on_payroll_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A person is paid: take the line out of the message; nobody left -> delete it."""
+    q = update.callback_query
+    text, gone = payroll.remove_paid(q.message.text_html, q.data)
+    if gone is None:
+        await q.answer("Уже отмечено")
+        return
+    when = datetime.datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')
+    who = (q.from_user.full_name if q.from_user else '?')
+    try:
+        await asyncio.to_thread(payroll.log_paid, gone[0], gone[1], when, who)
+    except Exception as exc:
+        log.error("Payroll paid log failed: %s", exc)
+    await q.answer(f"Оплачено: {gone[0]} {payroll.money(gone[1])}")
+    if text is None:
+        try:
+            await q.message.delete()
+            return
+        except Exception:
+            text = f"✅ <b>Зарплата оплачена полностью</b> ({when})"
+    await q.edit_message_text(text=text, parse_mode='HTML',
+                              disable_web_page_preview=True,
+                              reply_markup=payroll_keyboard(text))
+
+
 async def payroll_topic(bot) -> int:
     if PAYROLL_TOPIC_ID:
         return int(PAYROLL_TOPIC_ID)
@@ -312,11 +349,12 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
         status, to_post = await asyncio.to_thread(payroll.collect)
         for msg_id, folder, text in to_post:
             tid = await payroll_topic(bot)
-            await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
-                                   text=text, parse_mode='HTML',
-                                   disable_web_page_preview=True)
+            sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                                          text=text, parse_mode='HTML',
+                                          disable_web_page_preview=True,
+                                          reply_markup=payroll_keyboard(text))
             when = datetime.datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')
-            await asyncio.to_thread(payroll.mark_sent, msg_id, folder, when)
+            await asyncio.to_thread(payroll.mark_sent, msg_id, folder, when, sent.message_id)
             status += f'\nОтправлено в тему {tid}: {folder}'
         _PAYROLL_FAILS['n'] = 0
         await asyncio.to_thread(payroll.record_status, 'OK\n' + status)
@@ -411,6 +449,7 @@ def main():
     app.add_handler(CommandHandler("sources", cmd_sources))
     app.add_handler(CommandHandler("refunds", cmd_refunds))
     app.add_handler(CallbackQueryHandler(on_refund_ok, pattern=f'^{REFUND_OK}$'))
+    app.add_handler(CallbackQueryHandler(on_payroll_paid, pattern=f'^{payroll.PAID_PREFIX}'))
     app.job_queue.run_daily(daily_job,
                             time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
                             name='meta_daily')

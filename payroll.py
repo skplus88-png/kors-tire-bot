@@ -319,7 +319,14 @@ def collect(now: datetime.datetime = None):
             continue
         folder = folder_for(m)
         if dropbox_exists(f'{folder}/_sent.txt'):
-            _done.add(m['id'])
+            sent = dropbox_get(f'{folder}/_sent.txt').decode('utf-8', 'replace')
+            if 'message_id=' not in sent and dropbox_exists(f'{folder}/_message_to_telegram.txt'):
+                # sent before the "paid" buttons existed: post once more, with buttons
+                text = dropbox_get(f'{folder}/_message_to_telegram.txt').decode('utf-8')
+                to_post.append((m['id'], folder, text))
+                lines.append(f'Повтор с кнопками: {folder}')
+            else:
+                _done.add(m['id'])
             continue
         files = attachments(token, m['id'])
         if not is_pay_stub_email(files):
@@ -350,9 +357,78 @@ def collect(now: datetime.datetime = None):
     return '\n'.join(lines), to_post
 
 
-def mark_sent(msg_id: str, folder: str, when: str):
-    dropbox_put(f'{folder}/_sent.txt', f'Отправлено в Telegram {when}\n'.encode('utf-8'))
+def mark_sent(msg_id: str, folder: str, when: str, message_id: int = None):
+    dropbox_put(f'{folder}/_sent.txt',
+                f'Отправлено в Telegram {when}\nmessage_id={message_id}\n'.encode('utf-8'))
     _done.add(msg_id)
+
+
+# ---------------------------------------------------------------- "paid" buttons
+
+BULLET = re.compile(r'^• (.+?) — <b>\$([\d,]+\.\d\d)</b>$')
+PERIOD = re.compile(r'^<b>\d\d\.\d\d–')
+PAID_PREFIX = 'payok:'
+
+
+def people_in(text_html: str) -> list:
+    """[(name, amount)] in the order they stand in the message."""
+    out = []
+    for line in text_html.split('\n'):
+        m = BULLET.match(line)
+        if m:
+            out.append((m.group(1), _num(m.group(2))))
+    return out
+
+
+def button_data(name: str) -> str:
+    return (PAID_PREFIX + name)[:64]
+
+
+def remove_paid(text_html: str, data: str):
+    """Drop the person the button stands for. Returns (new text or None when
+    nobody is left, (name, amount) removed or None when already gone)."""
+    lines = text_html.split('\n')
+    gone = None
+    for k, line in enumerate(lines):
+        m = BULLET.match(line)
+        if m and button_data(m.group(1)) == data:
+            gone = (m.group(1), _num(m.group(2)))
+            del lines[k]
+            break
+    if gone is None:
+        return text_html, None
+    out, k = [], 0
+    while k < len(lines):
+        line = lines[k]
+        if PERIOD.match(line):
+            j = k + 1
+            bullets = []
+            while j < len(lines) and BULLET.match(lines[j]):
+                bullets.append(lines[j]); j += 1
+            has_total = j < len(lines) and lines[j].startswith('Итого:')
+            if bullets:
+                out.append(line); out.extend(bullets)
+                sub = round(sum(_num(BULLET.match(b).group(2)) for b in bullets), 2)
+                out.append(f'Итого: {money(sub)}')
+            elif out and out[-1] == '':
+                out.pop()
+            k = j + (1 if has_total else 0)
+            continue
+        out.append(line); k += 1
+    left = people_in('\n'.join(out))
+    if not left:
+        return None, gone
+    rest = round(sum(a for _, a in left), 2)
+    out = [f'<b>Осталось перевести: {money(rest)}</b>'
+           if (l.startswith('<b>Всего к переводу:') or l.startswith('<b>Осталось перевести:')) else l
+           for l in out]
+    return '\n'.join(out), gone
+
+
+def log_paid(name: str, amount: float, when: str, who: str):
+    path = f'{PAYROLL_DIR}/_paid_log.txt'
+    old = dropbox_get(path).decode('utf-8') if dropbox_exists(path) else ''
+    dropbox_put(path, (old + f'{when}\t{name}\t{money(amount)}\tотметил {who}\n').encode('utf-8'))
 
 
 def topic_id_saved():
