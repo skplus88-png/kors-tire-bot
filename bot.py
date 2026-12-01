@@ -11,6 +11,7 @@ Commands
 - /health  checks the Meta connection
 - /report  sends the Meta report now to the Marketing topic
 - /sources [days]  where paying customers come from -> Sales topic (also weekly, Monday)
+- /refunds [days]  Shopify refunds of the last N days -> Refunds topic (also daily, for yesterday)
 
 The old call-card -> Kommo lead bot lived here until 30 Nov 2026; it is in
 git history (commit f81c8a2 and earlier).
@@ -23,9 +24,11 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import refunds
 import sources
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ContextTypes)
 
 logging.basicConfig(format='%(asctime)s %(levelname)s %(message)s',
                     level=logging.INFO)
@@ -40,6 +43,8 @@ REPORTS_CHAT_ID = int(os.environ.get('REPORTS_CHAT_ID', '-1005683194620'))
 MARKETING_TOPIC_ID = int(os.environ.get('MARKETING_TOPIC_ID', '2'))
 SALES_TOPIC_ID = os.environ.get('SALES_TOPIC_ID', '3')
 SOURCES_DAYS = int(os.environ.get('SOURCES_DAYS', '28'))
+REFUNDS_TOPIC_ID = os.environ.get('REFUNDS_TOPIC_ID', '')
+REFUND_OK = 'refund_ok'
 REPORT_HOUR = int(os.environ.get('REPORT_HOUR', '8'))
 
 META_TOKEN = os.environ.get('META_TOKEN')
@@ -197,6 +202,65 @@ async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ {exc}")
 
 
+# ---------------------------------------------------------------- refunds
+
+async def send_refunds(bot, days: int = 1) -> int:
+    """One message per Shopify refund of the last `days` full days."""
+    if not REFUNDS_TOPIC_ID:
+        raise RuntimeError("REFUNDS_TOPIC_ID not set")
+    today = datetime.datetime.now(LOCAL_TZ).date()
+    items = refunds.shopify_refunds(today - datetime.timedelta(days=days),
+                                    today - datetime.timedelta(days=1))
+    button = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Проверено",
+                                                         callback_data=REFUND_OK)]])
+    for rf in items:
+        await bot.send_message(chat_id=REPORTS_CHAT_ID,
+                               message_thread_id=int(REFUNDS_TOPIC_ID),
+                               text=refunds.refund_text(rf), parse_mode='HTML',
+                               reply_markup=button, disable_web_page_preview=True)
+    log.info("Refunds posted: %s", len(items))
+    return len(items)
+
+
+async def daily_refunds_job(context: ContextTypes.DEFAULT_TYPE):
+    if not REFUNDS_TOPIC_ID:
+        log.warning("Refunds skipped: REFUNDS_TOPIC_ID not set")
+        return
+    try:
+        await send_refunds(context.bot)
+    except Exception as exc:
+        log.error("Refunds failed: %s", exc, exc_info=True)
+        await context.bot.send_message(
+            chat_id=REPORTS_CHAT_ID, message_thread_id=int(REFUNDS_TOPIC_ID),
+            text=f"❌ Возвраты за вчера не собраны: {html.escape(str(exc)[:300])}")
+
+
+async def cmd_refunds(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    days = 1
+    if context.args and context.args[0].isdigit():
+        days = max(1, min(14, int(context.args[0])))
+    try:
+        n = await send_refunds(context.bot, days)
+        await update.message.reply_text(
+            f"Возвратов за {days} дн.: {n}" + (" — отправлены в «Возвраты»." if n else "."))
+    except Exception as exc:
+        await update.message.reply_text(f"❌ {exc}")
+
+
+async def on_refund_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Button "Проверено": remove the reminder; if Telegram refuses, mark it."""
+    q = update.callback_query
+    await q.answer("Отмечено")
+    try:
+        await q.message.delete()
+    except Exception as exc:
+        log.warning("Refund message not deleted (%s), marking instead", exc)
+        stamp = datetime.datetime.now(LOCAL_TZ).strftime('%d.%m %H:%M')
+        await q.edit_message_text(
+            text=f"{q.message.text_html}\n✅ <b>Проверено {stamp}</b>",
+            parse_mode='HTML', disable_web_page_preview=True)
+
+
 async def alert_admin(bot, text: str):
     if ADMIN_CHAT_ID:
         try:
@@ -258,6 +322,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         lines.append(f"❌ Shopify FAILED — {exc}")
     lines.append(f"Тема «Продажи»: {SALES_TOPIC_ID or '❌ SALES_TOPIC_ID не задан'}")
+    lines.append(f"Тема «Возвраты»: {REFUNDS_TOPIC_ID or '❌ REFUNDS_TOPIC_ID не задан'}")
     lines.append(f"Отчёт каждый день в {REPORT_HOUR}:00 ({LOCAL_TZ.key}) "
                  f"→ чат {REPORTS_CHAT_ID}, тема {MARKETING_TOPIC_ID}")
     await update.message.reply_text("\n".join(lines))
@@ -269,12 +334,17 @@ def main():
     app.add_handler(CommandHandler("health", cmd_health))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("sources", cmd_sources))
+    app.add_handler(CommandHandler("refunds", cmd_refunds))
+    app.add_handler(CallbackQueryHandler(on_refund_ok, pattern=f'^{REFUND_OK}$'))
     app.job_queue.run_daily(daily_job,
                             time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
                             name='meta_daily')
     app.job_queue.run_daily(weekly_sources_job,
                             time=datetime.time(REPORT_HOUR, 5, tzinfo=LOCAL_TZ),
                             days=(1,), name='sources_weekly')
+    app.job_queue.run_daily(daily_refunds_job,
+                            time=datetime.time(REPORT_HOUR, 15, tzinfo=LOCAL_TZ),
+                            name='refunds_daily')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
              "SET" if META_TOKEN else "MISSING", REPORT_HOUR, LOCAL_TZ.key,
              REPORTS_CHAT_ID, MARKETING_TOPIC_ID)
