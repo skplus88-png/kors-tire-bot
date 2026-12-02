@@ -40,6 +40,7 @@ import requests
 zoneinfo.reset_tzpath(to=[])
 
 import payroll
+import statements
 import etransfer
 import refunds
 import sources
@@ -376,6 +377,69 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
                 log.error("Payroll alert failed: %s", exc2)
 
 
+STATEMENTS_ENABLED = os.environ.get('STATEMENTS_ENABLED', '0') == '1'
+_STATEMENTS_FAILS = {'n': 0}
+
+
+def statement_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "✅ Оплачено", callback_data=statements.PAID_PREFIX + 'x')]])
+
+
+async def on_statement_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Statement paid: log it and remove the message."""
+    q = update.callback_query
+    when = datetime.datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')
+    who = (q.from_user.full_name if q.from_user else '?')
+    first = (q.message.text or '').split('\n')
+    summary = ' '.join(first[:2])[:120]
+    try:
+        await asyncio.to_thread(statements.log_paid, summary, when, who)
+    except Exception as exc:
+        log.error("Statement paid log failed: %s", exc)
+    await q.answer("Отмечено: оплачено")
+    try:
+        await q.message.delete()
+    except Exception:
+        await q.edit_message_text(text=f"{q.message.text_html}\n✅ <b>Оплачено {when}</b>",
+                                  parse_mode='HTML', disable_web_page_preview=True)
+
+
+async def statements_topic(bot) -> int:
+    tid = await asyncio.to_thread(statements.topic_id_saved)
+    if tid:
+        return tid
+    topic = await bot.create_forum_topic(chat_id=REPORTS_CHAT_ID, name='Стейтменты')
+    await asyncio.to_thread(statements.save_topic_id, topic.message_thread_id)
+    return topic.message_thread_id
+
+
+async def statements_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every 15 min: supplier statement in accounting@ -> PDF to Dropbox -> one line to 'Стейтменты'."""
+    if not STATEMENTS_ENABLED or not statements.DATABASE_URL:
+        return
+    bot = context.bot
+    try:
+        status, to_post = await asyncio.to_thread(statements.collect)
+        for msg_id, text, summary in to_post:
+            tid = await statements_topic(bot)
+            sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                                          text=text, parse_mode='HTML',
+                                          disable_web_page_preview=True,
+                                          reply_markup=statement_keyboard())
+            await asyncio.to_thread(statements.mark_seen, msg_id, sent.message_id, summary)
+        _STATEMENTS_FAILS['n'] = 0
+        await asyncio.to_thread(statements.record_status, 'OK\n' + status)
+    except Exception as exc:
+        log.error("Statements failed: %s", exc, exc_info=True)
+        _STATEMENTS_FAILS['n'] += 1
+        err = f'{type(exc).__name__}: {exc}'
+        await asyncio.to_thread(statements.record_status, 'ОШИБКА\n' + err)
+        if _STATEMENTS_FAILS['n'] == 4:   # an hour of failures: say it once
+            await alert_admin(bot, f"⛔ Стейтменты: уже час не могу обработать почту "
+                                   f"accounting@ — {err[:400]}")
+
+
 async def alert_admin(bot, text: str):
     if ADMIN_CHAT_ID:
         try:
@@ -498,6 +562,7 @@ def main():
     app.add_handler(CommandHandler("etransfer", cmd_etransfer))
     app.add_handler(CallbackQueryHandler(on_refund_ok, pattern=f'^{REFUND_OK}$'))
     app.add_handler(CallbackQueryHandler(on_payroll_paid, pattern=f'^{payroll.PAID_PREFIX}'))
+    app.add_handler(CallbackQueryHandler(on_statement_paid, pattern=f'^{statements.PAID_PREFIX}'))
     app.job_queue.run_daily(daily_job,
                             time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
                             name='meta_daily')
@@ -509,6 +574,8 @@ def main():
                             name='refunds_daily')
     app.job_queue.run_repeating(payroll_job, interval=900, first=60,
                                 name='payroll_poll')
+    app.job_queue.run_repeating(statements_job, interval=900, first=120,
+                                name='statements_poll')
     app.job_queue.run_repeating(etransfer_job, interval=ETRANSFER_POLL_SECONDS,
                                 first=20, name='etransfer')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
