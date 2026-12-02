@@ -3,7 +3,7 @@
 Every ETRANSFER_POLL_SECONDS the bot reads the info@korstire.ca mailbox
 (Microsoft Graph, the payroll app's Mail.Read) for new letters from
 notify@payments.interac.ca. For each incoming transfer it creates one task in
-the Asana project KORS General (English, no assignee, no due date) and removes
+the Asana project E-Transfers (English, no assignee, no due date) and removes
 the token owner from the task's followers. Transfers between our own accounts
 (sender 8948135 CANADA INC.) are skipped.
 
@@ -33,7 +33,7 @@ SKIP_SENDERS = [s.strip().upper() for s in
                 os.environ.get('ETRANSFER_SKIP', '8948135').split(',') if s.strip()]
 
 ASANA_TOKEN = os.environ.get('ASANA_TOKEN')
-ASANA_PROJECT = os.environ.get('ETRANSFER_ASANA_PROJECT', '1219799494941944')
+ASANA_PROJECT = os.environ.get('ETRANSFER_ASANA_PROJECT', '1221080953635912')
 ASANA = 'https://app.asana.com/api/1.0'
 DATABASE_URL = os.environ.get('DATABASE_URL')
 LOCAL_TZ = ZoneInfo(os.environ.get('LOCAL_TZ', 'America/Vancouver'))
