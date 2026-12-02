@@ -34,7 +34,7 @@ DT_ACCOUNTS = {'1054381': 'Kelowna', '1088358': 'Vernon'}
 # Sender -> supplier name. Anyone else: the name from the subject or the sender.
 SUPPLIERS = {
     'statement@grtouchette.com': 'DT Tire',
-    'noreply@tirebase.io': 'NCT (North Country Tire)',
+    'noreply@tirebase.io': 'Torq Line Distributors',   # tirebase — их портал
     'info@northcountrytire.ca': 'NCT (North Country Tire)',
     'sales@formuladistributors.com': 'Formula Distributors',
     'rmceache@okanagan.net': 'Prema Okanagan North',
@@ -50,6 +50,8 @@ SKIP_SENDER = re.compile(r'scotiabank|wise\.com|rbc|commercecontrol|ringcentral|
 STATEMENT_WORD = re.compile(r'statement|ACCPS1NST', re.I)
 
 PAID_PREFIX = 'stmok:'
+KORS_QBO_URL = os.environ.get('KORS_QBO_URL', 'https://kors-qbo-production.up.railway.app')
+RECONCILE = {'DT Tire', 'NCT (North Country Tire)'}   # эти сверяем с QuickBooks построчно
 
 
 # ---------------------------------------------------------------- storage
@@ -237,6 +239,118 @@ def location_of(msg: dict, supplier: str) -> str:
     return ''
 
 
+# ---------------------------------------------------------------- reconciliation (DT, NCT)
+
+_FR = r'\(?\d{1,3}(?:[ \u00a0\u202f]\d{3})*,\d{2}\$\)?'
+DT_LINE = re.compile(r'\b(IN|CR|UC|PP|DP|CB|ZD)\s+(\d{6,10})\s+(\d{4}-\d\d-\d\d)\s+'
+                     r'(\d{4}-\d\d-\d\d)\s+(\S+;\s*PO:\S*|[A-Za-z][^$]{0,60}?)\s+'
+                     r'(' + _FR + r')\s+(' + _FR + r')')
+NCT_LINE = re.compile(r'(\d{4} [A-Z][a-z]{2} \d\d)\s+([A-Z]{1,3}\d{4,})\s+'
+                      r'(Invoice|Credit Memo|Credit|Payment|Debit Memo)\s+(.{0,80}?)\s+'
+                      r'\d{4} [A-Z][a-z]{2} \d\d\s+\(?-?\$[\d,]+\.\d\d\)?[A-Z]{0,3}\s+'
+                      r'(\(?-?\$[\d,]+\.\d\d\)?)')
+
+
+def _fr(x: str) -> float:
+    v = float(re.sub(r'[^\d,]', '', x).replace(',', '.'))
+    return -v if x.startswith('(') else v
+
+
+def _us(x: str) -> float:
+    v = float(re.sub(r'[^\d.]', '', x))
+    return -v if (x.startswith('(') or '-' in x) else v
+
+
+def statement_lines(supplier: str, text: str) -> list:
+    t = re.sub(r'\s+', ' ', text)
+    out = []
+    if supplier == 'DT Tire':
+        for m in DT_LINE.finditer(t):
+            po = re.search(r'PO:\s*(\S+)', m.group(5))
+            out.append({'type': m.group(1), 'doc': m.group(2).lstrip('0'), 'date': m.group(3),
+                        'po': po.group(1) if po else '', 'amount': _fr(m.group(6))})
+    else:
+        for m in NCT_LINE.finditer(t):
+            po = re.search(r'PO:\s*(\S+)', m.group(4))
+            kind = m.group(3)
+            d = datetime.datetime.strptime(m.group(1), '%Y %b %d').date().isoformat()
+            out.append({'type': 'CR' if kind.startswith('Credit') else ('PP' if kind == 'Payment' else 'IN'),
+                        'doc': m.group(2), 'date': d, 'po': po.group(1) if po else '',
+                        'amount': _us(m.group(5))})
+    return out
+
+
+def qbo_check(docs: list, since: str) -> dict:
+    import requests
+    r = requests.get(f'{KORS_QBO_URL}/statement/check',
+                     params={'bills': ','.join(docs), 'since': since}, timeout=300)
+    if r.status_code != 200:
+        raise RuntimeError(f'kors-qbo /statement/check {r.status_code}: {r.text[:200]}')
+    return r.json()['result']
+
+
+def reconcile(supplier: str, text: str, total: float):
+    """(lines of Telegram text, pay amount) or (None, reason)."""
+    lines = statement_lines(supplier, text)
+    if not lines:
+        return None, 'строки счетов в PDF не разобрал'
+    if abs(round(sum(x['amount'] for x in lines), 2) - total) >= 0.005:
+        return None, (f'строки ({len(lines)}) дают {money(sum(x["amount"] for x in lines))}, '
+                      f'а итог {money(total)}')
+    inv = [x for x in lines if x['type'] == 'IN']
+    since = (datetime.date.fromisoformat(min(x['date'] for x in lines))
+             - datetime.timedelta(days=30)).isoformat()
+    q = qbo_check(sorted({x['doc'] for x in inv}), since)
+    pay, unpaid_sale, no_sale, no_bill = [], [], [], []
+    for x in inv:
+        r = q.get(x['doc']) or {'bills': [], 'sales': []}
+        if not r['bills']:
+            no_bill.append(x)
+        elif not r['sales']:
+            no_sale.append(x)
+        elif any(float(s.get('balance') or 0) > 0.005 for s in r['sales']):
+            x['sale'] = ', '.join(sorted({s['doc'] for s in r['sales']}))
+            unpaid_sale.append(x)
+        else:
+            pay.append(x)
+    # Кредит-нота с той же суммой, что неоплачиваемый счёт стейтмента = возврат, закрыто
+    open_inv = no_bill + no_sale + unpaid_sale
+    pairs, lone_cr = [], []
+    for c in (x for x in lines if x['type'] == 'CR'):
+        mate = next((i for i in open_inv if abs(i['amount'] + c['amount']) < 0.005), None)
+        if mate:
+            open_inv.remove(mate)
+            for grp in (no_bill, no_sale, unpaid_sale):
+                if mate in grp:
+                    grp.remove(mate)
+            pairs.append((mate, c))
+        else:
+            lone_cr.append(c)
+    other = [x for x in lines if x['type'] not in ('IN', 'CR')]
+    s = lambda xs: round(sum(x['amount'] for x in xs), 2)   # noqa: E731
+    out = [f'💰 <b>К оплате по сверке: {money(s(pay))}</b> ({len(pay)} сч.: продано, клиент оплатил)']
+    dont = no_bill + no_sale + unpaid_sale
+    if dont:
+        out.append(f'⛔ Не платить: {money(s(dont))}')
+        for x in no_bill:
+            out.append(f'• {x["doc"]} PO {html.escape(x["po"])} {money(x["amount"])} — не продано (билла в QBO нет)')
+        for x in no_sale:
+            out.append(f'• {x["doc"]} PO {html.escape(x["po"])} {money(x["amount"])} — билл есть, продажи нет')
+        for x in unpaid_sale:
+            out.append(f'• {x["doc"]} PO {html.escape(x["po"])} {money(x["amount"])} — продано '
+                       f'({html.escape(x["sale"])}), клиент не оплатил')
+    if pairs:
+        out.append(f'↩️ Возвраты, закрыты кредит-нотами: {len(pairs)} (в ноль)')
+    if lone_cr:
+        out.append(f'➖ Кредит-ноты без своего счёта в стейтменте: {money(s(lone_cr))} — можно вычесть')
+        for c in lone_cr:
+            out.append(f'• {c["doc"]} {html.escape(c["po"])} {money(c["amount"])}')
+    if other:
+        out.append(f'Прочее в стейтменте (оплаты, авансы): {money(s(other))}')
+    out.append('✅ строки стейтмента = итог до цента')
+    return out, s(pay)
+
+
 def money(x: float) -> str:
     return f'-${-x:,.2f}' if x < 0 else f'${x:,.2f}'
 
@@ -255,12 +369,22 @@ def build_line(msg: dict, supplier: str, loc: str, pdf_name: str, text: str, pat
     if total is None:
         out.append(f'⚠️ Сумму не прочитал ({html.escape(info)}) — смотри PDF')
     else:
-        out.append(f'По стейтменту: <b>{money(total)}</b>')
-        if supplier == 'DT Tire':
-            due = datetime.date(when.year, when.month, 20) if when.day <= 15 else None
-            if due:
-                out.append(f'Срок DT: до {due:%d.%m}')
-        out.append('✅ сходится: сумма по срокам = итог')
+        due = ''
+        if supplier == 'DT Tire' and when.day <= 15:
+            due = f' · срок до {datetime.date(when.year, when.month, 20):%d.%m}'
+        if supplier in RECONCILE:
+            out.append(f'По стейтменту: {money(total)}{due}')
+            try:
+                rec, _ = reconcile(supplier, text, total)
+            except Exception as exc:
+                rec, _ = None, f'QuickBooks не ответил: {type(exc).__name__}: {exc}'[:200]
+            if rec is None:
+                out.append(f'⚠️ Сверку не сделал ({html.escape(str(_))}) — к оплате НЕ считаю, смотри PDF')
+            else:
+                out.extend(rec)
+        else:
+            out.append(f'По стейтменту: <b>{money(total)}</b>{due}')
+            out.append('✅ сходится: сумма по срокам = итог')
     out.append(f'Пришёл {when:%d.%m %H:%M} · PDF: Dropbox /Apps/KORS Card Scans{html.escape(path)}')
     return {'title': title, 'total': total, 'text': '\n'.join(out)}
 
@@ -327,8 +451,11 @@ def preview() -> str:
     return status + '\n\n' + '\n\n'.join(t for _, t, _ in to_post)
 
 
-def debug(subject_part: str):
+def debug(subject_part: str, days: int = None):
     """Console: text pypdf reads from the PDFs of emails whose subject contains subject_part."""
+    global STATEMENTS_LOOKBACK_DAYS
+    if days:
+        STATEMENTS_LOOKBACK_DAYS = days
     token = payroll.graph_token()
     for m in candidate_messages(token, datetime.datetime.now(datetime.timezone.utc)):
         if subject_part.lower() in (m.get('subject') or '').lower():
@@ -337,6 +464,11 @@ def debug(subject_part: str):
                 print('=====', m.get('subject'), '|', name, '| bytes', len(data), '| chars', len(text))
                 print(text[:1500])
                 print('money:', money_values(text)[:40])
+                sup = supplier_of(m)
+                if sup in RECONCILE:
+                    ls = statement_lines(sup, text)
+                    print('lines:', len(ls), 'sum', round(sum(x['amount'] for x in ls), 2),
+                          'aging total', aging_total(text)[0], ls[:3])
 
 
 def log_paid(summary: str, when: str, who: str):
