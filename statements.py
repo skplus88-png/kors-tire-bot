@@ -301,11 +301,15 @@ def reconcile(supplier: str, text: str, total: float):
     since = (datetime.date.fromisoformat(min(x['date'] for x in lines))
              - datetime.timedelta(days=30)).isoformat()
     q = qbo_check(sorted({x['doc'] for x in inv}), since)
-    pay, unpaid_sale, no_sale, no_bill = [], [], [], []
+    pay, unpaid_sale, no_sale, no_bill, mismatch = [], [], [], [], []
     for x in inv:
         r = q.get(x['doc']) or {'bills': [], 'sales': []}
+        btot = round(sum(float(b.get('total') or 0) for b in r['bills']), 2)
         if not r['bills']:
             no_bill.append(x)
+        elif abs(btot - x['amount']) >= 0.01:
+            x['btot'] = btot
+            mismatch.append(x)
         elif not r['sales']:
             no_sale.append(x)
         elif any(float(s.get('balance') or 0) > 0.005 for s in r['sales']):
@@ -314,13 +318,13 @@ def reconcile(supplier: str, text: str, total: float):
         else:
             pay.append(x)
     # Кредит-нота с той же суммой, что неоплачиваемый счёт стейтмента = возврат, закрыто
-    open_inv = no_bill + no_sale + unpaid_sale
+    open_inv = no_bill + no_sale + unpaid_sale + mismatch
     pairs, lone_cr = [], []
     for c in (x for x in lines if x['type'] == 'CR'):
         mate = next((i for i in open_inv if abs(i['amount'] + c['amount']) < 0.005), None)
         if mate:
             open_inv.remove(mate)
-            for grp in (no_bill, no_sale, unpaid_sale):
+            for grp in (no_bill, no_sale, unpaid_sale, mismatch):
                 if mate in grp:
                     grp.remove(mate)
             pairs.append((mate, c))
@@ -329,7 +333,7 @@ def reconcile(supplier: str, text: str, total: float):
     other = [x for x in lines if x['type'] not in ('IN', 'CR')]
     s = lambda xs: round(sum(x['amount'] for x in xs), 2)   # noqa: E731
     out = [f'💰 <b>К оплате по сверке: {money(s(pay))}</b> ({len(pay)} сч.: продано, клиент оплатил)']
-    dont = no_bill + no_sale + unpaid_sale
+    dont = no_bill + no_sale + unpaid_sale + mismatch
     if dont:
         out.append(f'⛔ Не платить: {money(s(dont))}')
         for x in no_bill:
@@ -339,6 +343,9 @@ def reconcile(supplier: str, text: str, total: float):
         for x in unpaid_sale:
             out.append(f'• {x["doc"]} PO {html.escape(x["po"])} {money(x["amount"])} — продано '
                        f'({html.escape(x["sale"])}), клиент не оплатил')
+        for x in mismatch:
+            out.append(f'• {x["doc"]} PO {html.escape(x["po"])} {money(x["amount"])} — в QBO билл '
+                       f'на {money(x["btot"])}, разобраться')
     if pairs:
         out.append(f'↩️ Возвраты, закрыты кредит-нотами: {len(pairs)} (в ноль)')
     if lone_cr:
