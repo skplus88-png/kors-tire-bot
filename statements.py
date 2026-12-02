@@ -280,10 +280,11 @@ def statement_lines(supplier: str, text: str) -> list:
     return out
 
 
-def qbo_check(docs: list, since: str) -> dict:
+def qbo_check(docs: list, since: str, sales: bool = True) -> dict:
     import requests
     r = requests.get(f'{KORS_QBO_URL}/statement/check',
-                     params={'bills': ','.join(docs), 'since': since}, timeout=300)
+                     params={'bills': ','.join(docs), 'since': since,
+                             'sales': 'true' if sales else 'false'}, timeout=300)
     if r.status_code != 200:
         raise RuntimeError(f'kors-qbo /statement/check {r.status_code}: {r.text[:200]}')
     return r.json()['result']
@@ -492,6 +493,8 @@ def is_overdue(msg: dict) -> bool:
     subj = msg.get('subject') or ''
     if re.match(r'^\s*(re|fw|fwd)\s*:', subj, re.I) and sender(msg).endswith('@korstire.ca'):
         return False
+    if STATEMENT_WORD.search(subj):
+        return False   # стейтменты и так приходят отдельной строкой
     if DUE_SUBJECT.search(subj):
         return True
     text = payroll.body_text(msg)[:1500]
@@ -529,7 +532,7 @@ def overdue_collect(now: datetime.datetime = None, dry: bool = False):
         if nums:
             try:
                 since = (now - datetime.timedelta(days=400)).date().isoformat()
-                q = qbo_check(nums, since)
+                q = qbo_check(nums, since, sales=False)
                 total = 0.0
                 for n in nums:
                     bills = (q.get(n.lstrip('0')) or {}).get('bills', [])

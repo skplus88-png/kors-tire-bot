@@ -379,7 +379,7 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
 
 STATEMENTS_ENABLED = os.environ.get('STATEMENTS_ENABLED', '1') == '1'
 _STATEMENTS_FAILS = {'n': 0}
-OVERDUE_ENABLED = os.environ.get('OVERDUE_ENABLED', '0') == '1'
+OVERDUE_ENABLED = os.environ.get('OVERDUE_ENABLED', '1') == '1'
 
 
 def statement_keyboard():
