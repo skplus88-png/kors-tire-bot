@@ -35,6 +35,8 @@ SKIP_SENDERS = [s.strip().upper() for s in
 ASANA_TOKEN = os.environ.get('ASANA_TOKEN')
 ASANA_PROJECT = os.environ.get('ETRANSFER_ASANA_PROJECT', '1221080953635912')
 ASANA = 'https://app.asana.com/api/1.0'
+ACTION_LINE = ("When you find what this payment is for, add a comment with the order "
+               "number and anything else useful. Then mark this task complete.")
 DATABASE_URL = os.environ.get('DATABASE_URL')
 LOCAL_TZ = ZoneInfo(os.environ.get('LOCAL_TZ', 'America/Vancouver'))
 
@@ -148,6 +150,8 @@ def task_text(t):
     lines.append('Status: ' + ('deposited automatically' if t['deposited']
                                else 'not deposited yet — needs to be accepted'))
     lines.append(f"Source: Interac notification to {MAILBOX}")
+    lines.append('')
+    lines.append(ACTION_LINE)
     return name, '\n'.join(lines)
 
 
