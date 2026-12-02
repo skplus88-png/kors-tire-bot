@@ -377,7 +377,7 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
                 log.error("Payroll alert failed: %s", exc2)
 
 
-STATEMENTS_ENABLED = os.environ.get('STATEMENTS_ENABLED', '0') == '1'
+STATEMENTS_ENABLED = os.environ.get('STATEMENTS_ENABLED', '1') == '1'
 _STATEMENTS_FAILS = {'n': 0}
 
 
