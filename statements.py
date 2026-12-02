@@ -458,6 +458,98 @@ def preview() -> str:
     return status + '\n\n' + '\n\n'.join(t for _, t, _ in to_post)
 
 
+# ---------------------------------------------------------------- overdue / past-due emails
+
+OVERDUE_LOOKBACK_DAYS = int(os.environ.get('OVERDUE_LOOKBACK_DAYS', '3'))
+DUE_SUBJECT = re.compile(r'past\s*due|overdue|final\s+notice|collection|unpaid|outstanding\s+(balance|invoice)|'
+                         r'payment\s+reminder|account\s+(on\s+)?hold|suspen', re.I)
+DUE_BODY = re.compile(r'past\s*due|overdue|final\s+notice|(not|n.?t)\s+(yet\s+)?receive[d]?\s+(your\s+|any\s+)?payment|'
+                      r'outstanding\s+balance|account\s+(is\s+)?on\s+hold|suspend', re.I)
+WEAK_SUBJECT = re.compile(r'reminder|payment|invoice|statement|account', re.I)
+INV_NUM = re.compile(r'(?:invoice|inv|bill)[\s_#:no.-]*([A-Z]{0,3}\d{4,10})', re.I)
+DONE_PREFIX = 'stmdone:'
+
+
+def _all_messages(token: str, now: datetime.datetime, days: int) -> list:
+    since = (now - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    url = f'{GRAPH}/users/{STATEMENTS_MAILBOX}/messages'
+    params = {'$filter': f'receivedDateTime ge {since}',
+              '$orderby': 'receivedDateTime asc',
+              '$select': 'id,subject,from,receivedDateTime,hasAttachments,body,parentFolderId',
+              '$top': '100'}
+    out = []
+    while url:
+        body = payroll.graph_get(token, url, params)
+        params = None
+        out.extend(body.get('value', []))
+        url = body.get('@odata.nextLink')
+    return out
+
+
+def is_overdue(msg: dict) -> bool:
+    if SKIP_SENDER.search(sender(msg)):
+        return False
+    subj = msg.get('subject') or ''
+    if re.match(r'^\s*(re|fw|fwd)\s*:', subj, re.I) and sender(msg).endswith('@korstire.ca'):
+        return False
+    if DUE_SUBJECT.search(subj):
+        return True
+    text = payroll.body_text(msg)[:1500]
+    return bool(WEAK_SUBJECT.search(subj) and DUE_BODY.search(text))
+
+
+def _attachment_names(token: str, message_id: str) -> list:
+    body = payroll.graph_get(
+        token, f'{GRAPH}/users/{STATEMENTS_MAILBOX}/messages/{message_id}/attachments',
+        {'$select': 'name'})
+    return [a.get('name') or '' for a in body.get('value', [])]
+
+
+def overdue_collect(now: datetime.datetime = None, dry: bool = False):
+    """Supplier says we owe / are late -> [(key, text, summary)]."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    token = payroll.graph_token()
+    done = set() if dry else seen_ids()
+    out = []
+    for m in _all_messages(token, now, OVERDUE_LOOKBACK_DAYS):
+        key = 'due:' + m['id']
+        if key in done or not is_overdue(m):
+            continue
+        names = _attachment_names(token, m['id']) if m.get('hasAttachments') else []
+        nums = []
+        for src in [m.get('subject') or '', payroll.body_text(m)[:3000]] + names:
+            for n in INV_NUM.findall(src):
+                if n not in nums:
+                    nums.append(n)
+        who = supplier_of(m)
+        when = received_local(m)
+        lines = [f'⏰ <b>Поставщик пишет о долге: {html.escape(who)}</b>',
+                 f'«{html.escape((m.get("subject") or "").strip()[:120])}» · {when:%d.%m %H:%M} · '
+                 f'{html.escape(STATEMENTS_MAILBOX)}']
+        if nums:
+            try:
+                since = (now - datetime.timedelta(days=400)).date().isoformat()
+                q = qbo_check(nums, since)
+                total = 0.0
+                for n in nums:
+                    bills = (q.get(n.lstrip('0')) or {}).get('bills', [])
+                    if not bills:
+                        lines.append(f'• счёт {html.escape(n)} — в QBO нет')
+                        continue
+                    bal = round(sum(float(b.get('balance') or 0) for b in bills), 2)
+                    tot = round(sum(float(b.get('total') or 0) for b in bills), 2)
+                    total += bal
+                    state = f'открыт {money(bal)}' if bal > 0.005 else f'оплачен ({money(tot)})'
+                    lines.append(f'• счёт {html.escape(n)} — в QBO {state}')
+                lines.append(f'Открыто в QBO по этим счетам: <b>{money(round(total, 2))}</b>')
+            except Exception as exc:
+                lines.append(f'⚠️ QuickBooks не ответил: {html.escape(str(exc)[:150])}')
+        else:
+            lines.append('Номеров счетов в письме не нашёл — открой письмо')
+        out.append((key, '\n'.join(lines), f'долг: {who}'))
+    return out
+
+
 def debug(subject_part: str, days: int = None):
     """Console: text pypdf reads from the PDFs of emails whose subject contains subject_part."""
     global STATEMENTS_LOOKBACK_DAYS

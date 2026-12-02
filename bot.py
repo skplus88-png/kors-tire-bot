@@ -379,6 +379,7 @@ async def payroll_job(context: ContextTypes.DEFAULT_TYPE):
 
 STATEMENTS_ENABLED = os.environ.get('STATEMENTS_ENABLED', '1') == '1'
 _STATEMENTS_FAILS = {'n': 0}
+OVERDUE_ENABLED = os.environ.get('OVERDUE_ENABLED', '0') == '1'
 
 
 def statement_keyboard():
@@ -402,6 +403,22 @@ async def on_statement_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.delete()
     except Exception:
         await q.edit_message_text(text=f"{q.message.text_html}\n✅ <b>Оплачено {when}</b>",
+                                  parse_mode='HTML', disable_web_page_preview=True)
+
+
+def overdue_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "✅ Разобрано", callback_data=statements.DONE_PREFIX + 'x')]])
+
+
+async def on_overdue_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer("Отмечено: разобрано")
+    try:
+        await q.message.delete()
+    except Exception:
+        when = datetime.datetime.now(LOCAL_TZ).strftime('%d.%m %H:%M')
+        await q.edit_message_text(text=f"{q.message.text_html}\n✅ <b>Разобрано {when}</b>",
                                   parse_mode='HTML', disable_web_page_preview=True)
 
 
@@ -431,6 +448,17 @@ async def statements_job(context: ContextTypes.DEFAULT_TYPE):
                                           read_timeout=60, write_timeout=60,
                                           connect_timeout=30, pool_timeout=30)
             await asyncio.to_thread(statements.mark_seen, msg_id, sent.message_id, summary)
+        due = await asyncio.to_thread(statements.overdue_collect) if OVERDUE_ENABLED else []
+        for key, text, summary in due:
+            tid = await statements_topic(bot)
+            sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                                          text=text, parse_mode='HTML',
+                                          disable_web_page_preview=True,
+                                          reply_markup=overdue_keyboard(),
+                                          read_timeout=60, write_timeout=60,
+                                          connect_timeout=30, pool_timeout=30)
+            await asyncio.to_thread(statements.mark_seen, key, sent.message_id, summary)
+            status += f'\nДолг: {summary}'
         _STATEMENTS_FAILS['n'] = 0
         await asyncio.to_thread(statements.record_status, 'OK\n' + status)
     except Exception as exc:
@@ -566,6 +594,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_refund_ok, pattern=f'^{REFUND_OK}$'))
     app.add_handler(CallbackQueryHandler(on_payroll_paid, pattern=f'^{payroll.PAID_PREFIX}'))
     app.add_handler(CallbackQueryHandler(on_statement_paid, pattern=f'^{statements.PAID_PREFIX}'))
+    app.add_handler(CallbackQueryHandler(on_overdue_done, pattern=f'^{statements.DONE_PREFIX}'))
     app.job_queue.run_daily(daily_job,
                             time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
                             name='meta_daily')
