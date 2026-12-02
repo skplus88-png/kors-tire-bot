@@ -409,7 +409,8 @@ async def statements_topic(bot) -> int:
     tid = await asyncio.to_thread(statements.topic_id_saved)
     if tid:
         return tid
-    topic = await bot.create_forum_topic(chat_id=REPORTS_CHAT_ID, name='Стейтменты')
+    topic = await bot.create_forum_topic(chat_id=REPORTS_CHAT_ID, name='Стейтменты',
+                                         read_timeout=60, write_timeout=60)
     await asyncio.to_thread(statements.save_topic_id, topic.message_thread_id)
     return topic.message_thread_id
 
@@ -426,7 +427,9 @@ async def statements_job(context: ContextTypes.DEFAULT_TYPE):
             sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
                                           text=text, parse_mode='HTML',
                                           disable_web_page_preview=True,
-                                          reply_markup=statement_keyboard())
+                                          reply_markup=statement_keyboard(),
+                                          read_timeout=60, write_timeout=60,
+                                          connect_timeout=30, pool_timeout=30)
             await asyncio.to_thread(statements.mark_seen, msg_id, sent.message_id, summary)
         _STATEMENTS_FAILS['n'] = 0
         await asyncio.to_thread(statements.record_status, 'OK\n' + status)
