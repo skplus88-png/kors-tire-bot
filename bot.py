@@ -40,6 +40,7 @@ import requests
 zoneinfo.reset_tzpath(to=[])
 
 import payroll
+import etransfer
 import refunds
 import sources
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -382,6 +383,33 @@ async def alert_admin(bot, text: str):
             log.error("Admin alert failed: %s", exc)
 
 
+ETRANSFER_POLL_SECONDS = int(os.environ.get('ETRANSFER_POLL_SECONDS', '30'))
+_etransfer_last_alert = [0.0]
+
+
+async def etransfer_job(context: ContextTypes.DEFAULT_TYPE):
+    """Incoming Interac e-Transfer on info@ -> task in Asana KORS General."""
+    if not etransfer.DATABASE_URL or not etransfer.ASANA_TOKEN:
+        return
+    try:
+        await asyncio.to_thread(etransfer.run_once)
+    except Exception as exc:
+        log.error("e-Transfer job failed: %s", exc)
+        now = datetime.datetime.now().timestamp()
+        if now - _etransfer_last_alert[0] > 3600:   # не чаще раза в час
+            _etransfer_last_alert[0] = now
+            await alert_admin(context.bot, f"❌ e-Transfer → Asana не работает: {exc}")
+
+
+async def cmd_etransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        st = await asyncio.to_thread(etransfer.status)
+        await update.message.reply_text(
+            f"e-Transfer → Asana: письма с {st['since'] or '—'}, задач создано: {st['tasks']}")
+    except Exception as exc:
+        await update.message.reply_text(f"❌ e-Transfer: {exc}")
+
+
 async def send_meta_report(bot):
     try:
         text = build_meta_report()
@@ -448,6 +476,7 @@ def main():
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("sources", cmd_sources))
     app.add_handler(CommandHandler("refunds", cmd_refunds))
+    app.add_handler(CommandHandler("etransfer", cmd_etransfer))
     app.add_handler(CallbackQueryHandler(on_refund_ok, pattern=f'^{REFUND_OK}$'))
     app.add_handler(CallbackQueryHandler(on_payroll_paid, pattern=f'^{payroll.PAID_PREFIX}'))
     app.job_queue.run_daily(daily_job,
@@ -461,6 +490,8 @@ def main():
                             name='refunds_daily')
     app.job_queue.run_repeating(payroll_job, interval=900, first=60,
                                 name='payroll_poll')
+    app.job_queue.run_repeating(etransfer_job, interval=ETRANSFER_POLL_SECONDS,
+                                first=20, name='etransfer')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
              "SET" if META_TOKEN else "MISSING", REPORT_HOUR, LOCAL_TZ.key,
              REPORTS_CHAT_ID, MARKETING_TOPIC_ID)
