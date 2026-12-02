@@ -198,7 +198,15 @@ def aging_total(text: str):
     return None, 'строки «по срокам = итог» в PDF нет'
 
 
+REPLY = re.compile(r'^\s*(re|fw|fwd)\s*:', re.I)
+INVOICE_FILE = re.compile(r'^inv|invoice', re.I)
+
+
 def is_statement(msg: dict, name: str, text: str) -> bool:
+    if REPLY.search(msg.get('subject') or ''):
+        return False   # переписка по старому стейтменту, не новый стейтмент
+    if INVOICE_FILE.search(name) and not STATEMENT_WORD.search(name):
+        return False   # Prema шлёт инвойсы Inv000….pdf тем же письмом «From Prema…»
     if STATEMENT_WORD.search(msg.get('subject') or '') or STATEMENT_WORD.search(name):
         return True
     # Known supplier whose subject does not say so (Prema: «From Prema South Central BC»)
@@ -317,6 +325,18 @@ def preview() -> str:
     """What would be posted now, without saving or marking anything (Railway console)."""
     status, to_post = collect(dry=True)
     return status + '\n\n' + '\n\n'.join(t for _, t, _ in to_post)
+
+
+def debug(subject_part: str):
+    """Console: text pypdf reads from the PDFs of emails whose subject contains subject_part."""
+    token = payroll.graph_token()
+    for m in candidate_messages(token, datetime.datetime.now(datetime.timezone.utc)):
+        if subject_part.lower() in (m.get('subject') or '').lower():
+            for name, data in attachments(token, m['id']):
+                text = payroll.pdf_text(data)
+                print('=====', m.get('subject'), '|', name, '| bytes', len(data), '| chars', len(text))
+                print(text[:1500])
+                print('money:', money_values(text)[:40])
 
 
 def log_paid(summary: str, when: str, who: str):
