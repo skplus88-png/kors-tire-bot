@@ -43,7 +43,8 @@ import payroll
 import etransfer
 import refunds
 import sources
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats,
+                      InlineKeyboardButton, InlineKeyboardMarkup, Update)
 from telegram.error import RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes)
@@ -469,8 +470,26 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+BOT_MENU = [
+    BotCommand('health', 'Проверить подключения (Meta, Protractor, Shopify)'),
+    BotCommand('report', 'Отчёт по рекламе Meta → тема Marketing'),
+    BotCommand('sources', 'Откуда клиенты → тема Sales'),
+    BotCommand('refunds', 'Изменения заказов за N дней (1–14) → тема Возвраты'),
+    BotCommand('etransfer', 'Сколько задач e-Transfer создано'),
+    BotCommand('id', 'Служебные номера чата'),
+]
+
+
+async def set_menu(app):
+    """The «Menu» button in the private chat with the bot."""
+    try:
+        await app.bot.set_my_commands(BOT_MENU, scope=BotCommandScopeAllPrivateChats())
+    except Exception as exc:
+        log.error("Menu not set: %s", exc)
+
+
 def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(set_menu).build()
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("health", cmd_health))
     app.add_handler(CommandHandler("report", cmd_report))
