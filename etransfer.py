@@ -39,6 +39,11 @@ ACTION_LINE = ("When you find what this payment is for, add a comment with the o
                "number and anything else useful. Then mark this task complete.")
 DATABASE_URL = os.environ.get('DATABASE_URL')
 LOCAL_TZ = ZoneInfo(os.environ.get('LOCAL_TZ', 'America/Vancouver'))
+MAX_PAGES = 40
+# The mailbox is re-read from the newest handled letter minus this margin, not
+# from the very first day: the query stays small, and a letter that lands late
+# is still inside the window. Handled ids are in etransfer_seen, so no doubles.
+OVERLAP = datetime.timedelta(days=3)
 
 
 # ---------- storage ----------
@@ -92,12 +97,21 @@ def _messages(since):
         '$select': 'id,subject,receivedDateTime,body',
         '$top': '25',
     }
-    r = requests.get(f'{GRAPH}/users/{MAILBOX}/messages', params=params, timeout=60,
-                     headers={'Authorization': 'Bearer ' + tok,
-                              'Prefer': 'outlook.body-content-type="text"'})
-    if r.status_code != 200:
-        raise RuntimeError(f'Graph {r.status_code}: {r.text[:300]}')
-    return r.json().get('value', [])
+    # Graph gives the letters in pages; follow @odata.nextLink to the end so
+    # that no letter is left behind however many have piled up.
+    url, out = f'{GRAPH}/users/{MAILBOX}/messages', []
+    for _ in range(MAX_PAGES):
+        r = requests.get(url, params=params, timeout=60,
+                         headers={'Authorization': 'Bearer ' + tok,
+                                  'Prefer': 'outlook.body-content-type="text"'})
+        if r.status_code != 200:
+            raise RuntimeError(f'Graph {r.status_code}: {r.text[:300]}')
+        data = r.json()
+        out.extend(data.get('value', []))
+        url, params = data.get('@odata.nextLink'), None
+        if not url:
+            return out
+    raise RuntimeError(f'Graph: more than {MAX_PAGES} pages of Interac letters')
 
 
 # ---------- parsing ----------
@@ -185,7 +199,10 @@ def run_once():
              .strftime('%Y-%m-%dT%H:%M:%SZ'))
         return []
     done = []
-    for msg in _messages(since):
+    start = _get('cursor') or since
+    newest = None
+    for msg in _messages(start):
+        newest = msg['receivedDateTime']
         if _seen(msg['id']):
             continue
         t = parse(msg)
@@ -196,6 +213,13 @@ def run_once():
         _mark(msg['id'], gid)
         done.append(task_text(t)[0])
         log.info('e-Transfer task %s: %s', gid, task_text(t)[0])
+    # Every letter up to `newest` is handled now (an error above leaves the
+    # cursor where it was). Move the cursor forward only, never before `since`.
+    if newest:
+        when = datetime.datetime.fromisoformat(newest.replace('Z', '+00:00')) - OVERLAP
+        cur = max(when.strftime('%Y-%m-%dT%H:%M:%SZ'), since)
+        if cur > start:
+            _set('cursor', cur)
     return done
 
 
