@@ -42,6 +42,7 @@ zoneinfo.reset_tzpath(to=[])
 import payroll
 import statements
 import manual_bills
+import expense_alerts
 import etransfer
 import refunds
 import sources
@@ -497,6 +498,30 @@ async def manual_bills_job(context: ContextTypes.DEFAULT_TYPE):
         await alert_admin(bot, f"⛔ Напоминания об оплате вручную не отправлены: {str(exc)[:300]}")
 
 
+EXPENSE_ALERTS_ENABLED = os.environ.get('EXPENSE_ALERTS_ENABLED', '1') == '1'
+
+
+async def expense_alerts_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every 30 min: files of the expense-table robot (bills that did not arrive) -> 'Стейтменты'."""
+    if not EXPENSE_ALERTS_ENABLED or not statements.DATABASE_URL:
+        return
+    bot = context.bot
+    try:
+        seen = await asyncio.to_thread(statements.seen_ids)
+        items = await asyncio.to_thread(expense_alerts.collect, seen)
+        for key, text, summary in items:
+            tid = await statements_topic(bot)
+            sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
+                                          text=text, parse_mode='HTML',
+                                          disable_web_page_preview=True,
+                                          read_timeout=60, write_timeout=60,
+                                          connect_timeout=30, pool_timeout=30)
+            await asyncio.to_thread(statements.mark_seen, key, sent.message_id, summary)
+    except Exception as exc:
+        log.error("Expense alerts failed: %s", exc, exc_info=True)
+        await alert_admin(bot, f"⛔ Счета не пришли — не смог отправить: {str(exc)[:300]}")
+
+
 async def alert_admin(bot, text: str):
     if ADMIN_CHAT_ID:
         try:
@@ -637,6 +662,8 @@ def main():
     app.job_queue.run_daily(manual_bills_job,
                             time=datetime.time(REPORT_HOUR, 20, tzinfo=LOCAL_TZ),
                             name='manual_bills_daily')
+    app.job_queue.run_repeating(expense_alerts_job, interval=1800, first=180,
+                                name='expense_alerts')
     app.job_queue.run_repeating(etransfer_job, interval=ETRANSFER_POLL_SECONDS,
                                 first=20, name='etransfer')
     log.info("Reports bot up. Meta token %s | daily at %s:00 %s | chat %s topic %s",
