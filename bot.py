@@ -509,14 +509,15 @@ async def expense_alerts_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         seen = await asyncio.to_thread(statements.seen_ids)
         items = await asyncio.to_thread(expense_alerts.collect, seen)
-        for key, text, summary in items:
+        for keys, text, summary in items:
             tid = await statements_topic(bot)
             sent = await bot.send_message(chat_id=REPORTS_CHAT_ID, message_thread_id=tid,
                                           text=text, parse_mode='HTML',
                                           disable_web_page_preview=True,
                                           read_timeout=60, write_timeout=60,
                                           connect_timeout=30, pool_timeout=30)
-            await asyncio.to_thread(statements.mark_seen, key, sent.message_id, summary)
+            for key in keys:
+                await asyncio.to_thread(statements.mark_seen, key, sent.message_id, summary)
     except Exception as exc:
         log.error("Expense alerts failed: %s", exc, exc_info=True)
         await alert_admin(bot, f"⛔ Счета не пришли — не смог отправить: {str(exc)[:300]}")

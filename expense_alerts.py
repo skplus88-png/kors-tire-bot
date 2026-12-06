@@ -1,8 +1,8 @@
 """Expense table robot -> Telegram: bills that did not arrive.
 
 The scheduled Claude robot «Таблица расходов» (set up 05.12.2026) writes one
-new .md file per day into the bot's Dropbox app folder, sub-folder
-EXPENSE_ALERTS, only when some bill did not arrive. This module posts each
+empty .md file per late bill into the bot's Dropbox app folder, sub-folder
+EXPENSE_ALERTS; the alert text is the file name. This module posts each
 new file once into the topic «Стейтменты» and remembers it in statements_seen
 (key expalert:<file name>), so a restart never posts it twice.
 """
@@ -43,26 +43,26 @@ def list_files() -> list:
     return sorted(names)
 
 
-def to_message(text: str) -> str:
-    """Plain text of the alert file -> Telegram HTML."""
-    lines = [ln.rstrip() for ln in text.strip().splitlines() if ln.strip()]
-    if not lines:
-        return ''
-    head = lines[0].lstrip('# ').strip()
-    body = [html.escape(ln.lstrip('-* ').strip()) for ln in lines[1:]]
-    msg = '\n'.join([f'⚠️ <b>{html.escape(head)}</b>'] + [f'• {ln}' for ln in body])
-    return msg[:MAX_LEN]
-
-
 def collect(seen: set) -> list:
-    """[(seen_key, text_html, summary)] for alert files not posted yet."""
-    out = []
+    """[(seen_key, text_html, summary)] for alert files not posted yet.
+
+    The bot's Dropbox app can list files but has no files.content.read scope,
+    so the robot puts the alert into the FILE NAME:
+    "<YYYY-MM-DD> -- <one alert line>.md". Files of one date go in one message.
+    """
+    by_day = {}
     for name in list_files():
         key = f'expalert:{name}'
-        if key in seen:
+        if key in seen or ' -- ' not in name:
             continue
-        raw = payroll.dropbox_get(f'{ALERTS_DIR}/{name}').decode('utf-8', 'replace')
-        msg = to_message(raw)
-        if msg:
-            out.append((key, msg, f'счета не пришли: {name}'))
+        day, line = name[:-3].split(' -- ', 1)
+        by_day.setdefault(day.strip(), []).append((key, line.strip()))
+    out = []
+    for day in sorted(by_day):
+        items = by_day[day]
+        lines = [f'⚠️ <b>Счета не пришли — {html.escape(day)}</b>']
+        lines += [f'• {html.escape(line)}' for _, line in items]
+        msg = '\n'.join(lines)[:MAX_LEN]
+        keys = [k for k, _ in items]
+        out.append((keys, msg, f'счета не пришли: {day} ({len(items)})'))
     return out
