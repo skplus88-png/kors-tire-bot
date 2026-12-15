@@ -647,9 +647,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_payroll_paid, pattern=f'^{payroll.PAID_PREFIX}'))
     app.add_handler(CallbackQueryHandler(on_statement_paid, pattern=f'^{statements.PAID_PREFIX}'))
     app.add_handler(CallbackQueryHandler(on_overdue_done, pattern=f'^{statements.DONE_PREFIX}'))
-    app.job_queue.run_daily(daily_job,
-                            time=datetime.time(REPORT_HOUR, 0, tzinfo=LOCAL_TZ),
-                            name='meta_daily')
+    # meta_daily (Meta ads report) removed 2026-12-15: Meta access restricted, token deleted
     app.job_queue.run_daily(weekly_sources_job,
                             time=datetime.time(REPORT_HOUR, 5, tzinfo=LOCAL_TZ),
                             days=(1,), name='sources_weekly')
