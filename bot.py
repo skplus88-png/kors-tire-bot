@@ -589,12 +589,7 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    lines = []
-    try:
-        acc = meta_get(META_AD_ACCOUNT, {'fields': 'name,account_status'})
-        lines.append(f"✅ Meta OK — {acc.get('name')} (status {acc.get('account_status')})")
-    except Exception as exc:
-        lines.append(f"❌ Meta FAILED — {exc}")
+    lines = []  # Meta check removed 2026-12-15
     try:
         lines.append(f"✅ Protractor OK — {len(sources.protractor_locations())} точки"
                      if sources.protractor_locations() else "❌ Protractor — ключи не заданы")
@@ -618,8 +613,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 BOT_MENU = [
-    BotCommand('health', 'Проверить подключения (Meta, Protractor, Shopify)'),
-    BotCommand('report', 'Отчёт по рекламе Meta → тема Marketing'),
+    BotCommand('health', 'Проверить подключения (Protractor, Shopify)'),
     BotCommand('sources', 'Откуда клиенты → тема Sales'),
     BotCommand('refunds', 'Изменения заказов за N дней (1–14) → тема Возвраты'),
     BotCommand('etransfer', 'Сколько задач e-Transfer создано'),
@@ -639,7 +633,6 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(set_menu).build()
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("health", cmd_health))
-    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("sources", cmd_sources))
     app.add_handler(CommandHandler("refunds", cmd_refunds))
     app.add_handler(CommandHandler("etransfer", cmd_etransfer))
