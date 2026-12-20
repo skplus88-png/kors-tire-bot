@@ -533,6 +533,8 @@ async def alert_admin(bot, text: str):
 
 ETRANSFER_POLL_SECONDS = int(os.environ.get('ETRANSFER_POLL_SECONDS', '30'))
 _etransfer_last_alert = [0.0]
+_etransfer_fails = [0]   # сбоев подряд; одиночный сбой Microsoft Graph — не тревога
+ETRANSFER_ALERT_AFTER = int(os.environ.get('ETRANSFER_ALERT_AFTER', '10'))
 
 
 async def etransfer_job(context: ContextTypes.DEFAULT_TYPE):
@@ -541,12 +543,16 @@ async def etransfer_job(context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         await asyncio.to_thread(etransfer.run_once)
+        _etransfer_fails[0] = 0
     except Exception as exc:
-        log.error("e-Transfer job failed: %s", exc)
+        _etransfer_fails[0] += 1
+        log.error("e-Transfer job failed (%d in a row): %s", _etransfer_fails[0], exc)
+        if _etransfer_fails[0] < ETRANSFER_ALERT_AFTER:
+            return
         now = datetime.datetime.now().timestamp()
         if now - _etransfer_last_alert[0] > 3600:   # не чаще раза в час
             _etransfer_last_alert[0] = now
-            await alert_admin(context.bot, f"❌ e-Transfer → Asana не работает: {exc}")
+            await alert_admin(context.bot, f"❌ e-Transfer: проверка почты info@ не проходит {_etransfer_fails[0]} раз подряд: {exc}")
 
 
 async def cmd_etransfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
